@@ -1,0 +1,90 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Environment variables
+.env
+.env.local
+.env.production
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data (never commit large data)
+data/
+*.db
+*.sqlite3
+
+# Logs
+logs/
+*.log
+
+# Test coverage
+htmlcov/
+.coverage
+coverage.xml
+
+# Docker
+docker-compose.override.yml
+
+# Node (frontend)
+node_modules/
+.next/
+out/
+.nuxt/
+
+# Build
+*.pyc
+*.pyo
+
+# AI logs — tracked structure, ignored content
+.ai-log/*.jsonl
+.ai-log/archive/
+
+# Eval — đầu vào judge sinh lại mỗi lần chạy
+eval/results/judge_input.jsonl
+
+# Cấu hình AI cá nhân — không đưa lên repo
+.claude/settings.local.json
+.agents/skills/
+.claude/skills/
+skills-lock.json
+
+# Cache công cụ (hiện chỉ được bỏ qua nhờ .gitignore nội bộ của pytest/ruff)
+.pytest_cache/
+.ruff_cache/
+
+# Dữ liệu chạy local
+.local/
+
+# Frontend local files
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/
+/frontend/coverage/
+
+# Local demo package and trained artifacts
+/frontend.zip
+
+# Mọi biến thể .env (root + frontend, gồm .env.supabase.local), trừ file mẫu.
+# Giữ khối này cuối file để dòng !.env.example không bị dòng nào phía sau ghi đè.
+.env.*
+!.env.example

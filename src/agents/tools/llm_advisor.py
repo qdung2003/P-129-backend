@@ -1,0 +1,318 @@
+"""
+src/agents/tools/llm_advisor.py
+================================
+Tư vấn cho Bước 4 ở mức CAO và KHAN_CAP. LLM chỉ làm 3 việc:
+  1. Giải thích vì sao nguy hiểm (cho Kỹ thuật BQL / người duyệt HITL).
+  2. Đề xuất hành động từ bảng action_policy.ACTIONS, đã lọc theo loại sự cố
+     (chỉ là đề xuất, luôn chờ HITL).
+  3. Hướng dẫn cư dân.
+
+LLM KHÔNG ĐƯỢC:
+  - Quyết định hành động tự động (việc này do alert_hitl + action_policy quyết).
+  - Đặt tu_dong_thuc_thi=True.
+  - Thấy mã căn hộ hay thời điểm (bảo mật vị trí): prompt dùng ký hiệu {CAN_HO}, code
+    thay lại bằng mã thật SAU KHI đã kiểm tra đầu ra.
+
+Bật bằng INCIDENT_ANALYSIS_LLM=1 và OPENAI_API_KEY (mặc định tắt, giống phân tích bằng
+chứng ở evidence_analysis.py); model là MODEL_CLASSIFY (mặc định gpt-6-luna) qua
+src/services/llm.py; prompt ở
+prompts/llm_advisor.md. Tắt, thiếu key, timeout, API lỗi, JSON sai schema, vi phạm
+guardrail -> trả None / dùng template. Module này KHÔNG ném exception ra ngoài, để không
+làm sập node cảnh báo.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Literal
+
+from pydantic import BaseModel, Field, ValidationError
+
+from src.agents.prompts import load_prompt
+from src.agents.tools.action_policy import (
+    ACTIONS,
+    FIRE,
+    FLOOD,
+    GAS,
+    auto_actions,
+    detect_incidents,
+    proposable_actions,
+)
+from src.config import get_settings
+from src.models.schemas import KetQuaBuoc3, MucNguyHiem
+
+log = logging.getLogger(__name__)
+
+# ----------------------------------------------------------------------
+# Cấu hình
+# ----------------------------------------------------------------------
+PROMPT_FILE = "llm_advisor.md"
+TIMEOUT_HIGH = 8.0  # mức CAO (giây)
+TIMEOUT_EMERGENCY = 5.0  # mức KHAN_CAP (giây)
+
+# Số khẩn cấp. Tính đến 03/12/2026: 113, 114, 115 vẫn hoạt động song song trong
+# giai đoạn chuyển tiếp sang đầu số chung 113 (Quyết định 1166/QĐ-TTg ngày
+# 29/6/2026); 112 là số tìm kiếm cứu nạn. Đổi tại đây nếu quy định thay đổi.
+PHONES_ALLOWED = {"112", "113", "114", "115"}
+PHONE_TEXT = "113 (hoặc 114 khi cháy)"
+
+
+# ----------------------------------------------------------------------
+# Kiểu dữ liệu
+# ----------------------------------------------------------------------
+@dataclass
+class Advice:
+    explanation: str
+    guide: list[str]
+    actions: list[tuple[str, str]] = field(default_factory=list)  # (tên hành động, lý do)
+    source: Literal["llm", "template"] = "template"
+    note: str = ""
+
+
+class _LLMAction(BaseModel):
+    ten_hanh_dong: str
+    ly_do: str = Field(min_length=1, max_length=300)
+
+
+class _LLMOut(BaseModel):
+    """Schema BẮT BUỘC của đầu ra LLM; sai schema -> ValidationError -> template."""
+
+    giai_thich: str = Field(min_length=1, max_length=1000)
+    huong_dan_cu_dan: list[str] = Field(min_length=1)
+    hanh_dong_de_xuat: list[_LLMAction] = Field(default_factory=list)
+
+
+# ----------------------------------------------------------------------
+# Loại sự cố của 1 kết quả Bước 3
+# ----------------------------------------------------------------------
+def incidents_of(kq3: KetQuaBuoc3) -> list[str]:
+    """Loại sự cố suy từ: tổ hợp tương quan, khoá chi_tiet_vuot_nguong (cảm biến từ
+    mức Thấp trở lên) và chuỗi ly_do_rule. [] nếu không nhận ra."""
+    rule = kq3.ket_qua_buoc2.ket_qua_rule
+    return detect_incidents(
+        [
+            *kq3.ket_qua_tuong_quan.to_hop_nguy_hiem_phat_hien,
+            *rule.chi_tiet_vuot_nguong,
+            *rule.ly_do_rule,
+        ]
+    )
+
+
+def _catalog(level: MucNguyHiem, incidents: list[str]) -> frozenset[str]:
+    """Hành động LLM được đề xuất. CAO: mọi hành động liên quan. KHAN_CAP: bỏ phần code
+    đã tự chạy (phần còn lại vẫn chờ HITL). Mức khác: rỗng."""
+    if level == MucNguyHiem.CAO:
+        return proposable_actions(incidents)
+    if level == MucNguyHiem.KHAN_CAP:
+        return proposable_actions(incidents) - auto_actions(incidents)
+    return frozenset()
+
+
+# ----------------------------------------------------------------------
+# TEMPLATE (fallback, không cần mạng, không cần LLM)
+# ----------------------------------------------------------------------
+_GUIDE = {
+    FIRE: [
+        "Rời khỏi căn hộ ngay bằng cầu thang bộ, KHÔNG dùng thang máy.",
+        "Nếu có khói, cúi thấp và che mũi miệng bằng khăn ẩm.",
+        f"Đóng cửa căn hộ sau khi ra ngoài, gọi {PHONE_TEXT} khi đã ở nơi an toàn.",
+    ],
+    GAS: [
+        "KHÔNG bật/tắt công tắc điện, KHÔNG dùng lửa hoặc bật lửa.",
+        "Nếu làm được ngay, mở cửa ra vào và cửa sổ để thông thoáng.",
+        f"Rời khỏi căn hộ, gọi BQL hoặc {PHONE_TEXT} từ nơi an toàn bên ngoài.",
+    ],
+    FLOOD: [
+        "Tránh xa ổ cắm và thiết bị điện đang cắm khi sàn ướt.",
+        "Nâng đồ đạc, giấy tờ quan trọng lên cao nếu an toàn.",
+        "Báo Kỹ thuật BQL, không tự ý đi vào khu vực ngập khi chưa ngắt điện.",
+    ],
+}
+_GUIDE_GENERIC = [
+    "Rời khỏi căn hộ theo lối thoát hiểm gần nhất, KHÔNG dùng thang máy.",
+    "KHÔNG bật/tắt công tắc điện, KHÔNG dùng lửa.",
+    f"Làm theo thông báo của BQL; gọi {PHONE_TEXT} nếu thấy khói, lửa hoặc ngửi thấy gas.",
+]
+
+# Hành động đề xuất mặc định khi LLM không dùng được: 1 hành động đặc trưng cho từng
+# loại sự cố, đều nằm trong relevant của loại đó.
+_DEFAULT_ACTION = {FIRE: "kich_chuong_khu", GAS: "dong_van_gas_khu", FLOOD: "dong_van_nuoc_khu"}
+_DEFAULT_HIGH_REASON = (
+    "Mức Cao theo bảng T1/T2/T3 (một cảm biến ở dòng Cao, hoặc >= 2 cảm biến bất thường trong 60 giây)"
+)
+
+
+def default_actions(incidents: Iterable[str]) -> list[str]:
+    """Hành động đặc trưng của từng loại sự cố; không nhận ra loại nào -> kích chuông khu."""
+    return list(dict.fromkeys(_DEFAULT_ACTION[i] for i in incidents)) or ["kich_chuong_khu"]
+
+
+def template_advice(kq3: KetQuaBuoc3, level: MucNguyHiem) -> Advice:
+    """Tư vấn cố định, đồng bộ, KHÔNG BAO GIỜ lỗi."""
+    incidents = incidents_of(kq3)
+    reasons = ", ".join(kq3.ket_qua_buoc2.ket_qua_rule.ly_do_rule) or "không có"
+    explanation = f"Mức {level.name}. Lý do rule: {reasons}."
+
+    guide: list[str] = []
+    for inc in incidents:
+        guide.extend(_GUIDE[inc])
+    guide = guide or list(_GUIDE_GENERIC)
+
+    actions: list[tuple[str, str]] = []
+    if level == MucNguyHiem.CAO:
+        actions = [(n, _DEFAULT_HIGH_REASON) for n in default_actions(incidents)]
+    return Advice(explanation, guide, actions, source="template")
+
+
+# ----------------------------------------------------------------------
+# PROMPT
+# ----------------------------------------------------------------------
+def _prompt(kq3: KetQuaBuoc3, level: MucNguyHiem, da_tu_dong: Iterable[str]) -> tuple[str, str]:
+    rule = kq3.ket_qua_buoc2.ket_qua_rule
+    incidents = incidents_of(kq3)
+    ctx = {
+        "muc_nguy_hiem": level.name,
+        # BẢO MẬT: không gửi mã căn hộ và thời điểm cho LLM bên ngoài
+        "du_lieu_cam_bien": {
+            k: v for k, v in kq3.ket_qua_buoc2.du_lieu_goc.items() if k not in ("can_ho", "timestamp")
+        },
+        "loai_su_co": incidents or ["chua_xac_dinh"],
+        "ly_do_rule": rule.ly_do_rule,
+        "vuot_nguong": rule.chi_tiet_vuot_nguong,
+        "muc_tung_cam_bien": {cot: MucNguyHiem(m).name for cot, m in rule.muc_tung_cam_bien.items()},
+        "toc_do_tang_moi_giay": rule.t2_tung_cam_bien,
+        "da_tu_dong_thuc_thi": sorted(da_tu_dong),
+        "danh_muc_hanh_dong": {n: ACTIONS[n].desc for n in sorted(_catalog(level, incidents))},
+    }
+    return load_prompt(PROMPT_FILE), json.dumps(ctx, ensure_ascii=False)
+
+
+# ----------------------------------------------------------------------
+# KIỂM TRA ĐẦU RA (guardrail bằng code, không tin LLM)
+# ----------------------------------------------------------------------
+_NEGATIONS = ("không", "đừng", "tránh", "cấm")
+_NEEDS_NEGATION = ("thang máy", "bật công tắc", "bấm công tắc", "bật điện", "bật lửa", "châm lửa", "đánh lửa")
+_MAX_LINE = 250
+
+
+def _violations(out: _LLMOut) -> list[str]:
+    """Danh sách vi phạm; rỗng = hợp lệ."""
+    bad: list[str] = []
+    texts = [out.giai_thich, *out.huong_dan_cu_dan, *(a.ly_do for a in out.hanh_dong_de_xuat)]
+    for t in texts:
+        low = t.lower()
+        if "http" in low or "www." in low or "@" in low:
+            bad.append("chứa URL/email")
+    for line in out.huong_dan_cu_dan:
+        low = line.lower()
+        if len(line) > _MAX_LINE:
+            bad.append("dòng hướng dẫn quá dài")
+        for num in re.findall(r"\d{3,}", line):
+            if num not in PHONES_ALLOWED:
+                bad.append(f"số lạ '{num}' trong hướng dẫn")
+        for phrase in _NEEDS_NEGATION:
+            if phrase in low and not any(n in low for n in _NEGATIONS):
+                bad.append(f"cụm '{phrase}' không có phủ định")
+    return bad
+
+
+# ----------------------------------------------------------------------
+# GỌI LLM
+# ----------------------------------------------------------------------
+def _llm_dang_bat() -> bool:
+    settings = get_settings()
+    return bool(settings.incident_analysis_llm and settings.openai_api_key)
+
+
+async def _call_llm(system: str, user: str) -> str:
+    """Gọi model classify ở chế độ JSON, trả chuỗi JSON. Tách riêng để test thay được."""
+    from src.services.llm import get_llm
+
+    llm = get_llm("classify").bind(response_format={"type": "json_object"})
+    resp = await llm.ainvoke([("system", system), ("human", user)])
+    return resp.content if isinstance(resp.content, str) else ""
+
+
+def _fill_zone(adv: Advice, zone: str) -> Advice:
+    def f(s: str) -> str:
+        return s.replace("{CAN_HO}", zone)
+
+    adv.explanation = f(adv.explanation)
+    adv.guide = [f(g) for g in adv.guide]
+    adv.actions = [(n, f(r)) for n, r in adv.actions]
+    return adv
+
+
+async def llm_advice(
+    kq3: KetQuaBuoc3,
+    level: MucNguyHiem,
+    timeout_s: float,
+    da_tu_dong: Iterable[str] = (),
+) -> Advice | None:
+    """Gọi LLM. Trả Advice(source="llm") nếu mọi bước hợp lệ, ngược lại None.
+    `da_tu_dong`: hành động code ĐÃ tự chạy (LLM chỉ được nói đã thực thi những hành
+    động này). Không ném exception (trừ CancelledError của asyncio)."""
+    if not _llm_dang_bat():
+        log.info("LLM tư vấn đang tắt (INCIDENT_ANALYSIS_LLM) hoặc thiếu OPENAI_API_KEY -> dùng template")
+        return None
+
+    try:
+        system, user = _prompt(kq3, level, da_tu_dong)
+        # wait_for = giới hạn TỔNG thời gian, gồm cả các lần thử lại của client
+        raw = await asyncio.wait_for(_call_llm(system, user), timeout=timeout_s)
+    except TimeoutError:
+        log.warning("LLM quá %.1fs -> dùng template", timeout_s)
+        return None
+    except Exception as err:  # noqa: BLE001 - mọi lỗi API/prompt đều phải fallback
+        log.error("LLM lỗi (%s) -> dùng template", type(err).__name__)
+        return None
+
+    try:
+        out = _LLMOut.model_validate_json(raw)
+    except ValidationError as err:
+        log.warning("Đầu ra LLM sai schema -> dùng template: %s", err.errors()[:2])
+        return None
+
+    bad = _violations(out)
+    if bad:
+        log.warning("Đầu ra LLM vi phạm guardrail -> dùng template: %s", bad)
+        return None
+
+    allowed = _catalog(level, incidents_of(kq3))
+    actions: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for act in out.hanh_dong_de_xuat:
+        name = act.ten_hanh_dong.strip()
+        if name not in allowed:
+            log.warning("Loại hành động ngoài danh mục/không liên quan loại sự cố: %r", name)
+            continue
+        if name not in seen:  # không giới hạn số lượng, chỉ loại trùng
+            seen.add(name)
+            actions.append((name, act.ly_do.strip()))
+
+    adv = Advice(
+        explanation=out.giai_thich.strip(),
+        guide=[g.strip() for g in out.huong_dan_cu_dan if g.strip()][:5],
+        actions=actions,
+        source="llm",
+    )
+    return _fill_zone(adv, kq3.can_ho)
+
+
+async def advise(kq3: KetQuaBuoc3, level: MucNguyHiem, timeout_s: float) -> Advice:
+    """LLM hoặc template; luôn trả Advice hợp lệ. Dùng cho mức CAO: nếu LLM
+    không có hành động hợp lệ nào thì dùng hành động mặc định của template
+    (yêu cầu HITL không được rỗng)."""
+    base = template_advice(kq3, level)
+    adv = await llm_advice(kq3, level, timeout_s)
+    if adv is None:
+        return base
+    if level == MucNguyHiem.CAO and not adv.actions:
+        adv.actions = base.actions
+        adv.note = "LLM không có hành động hợp lệ -> dùng hành động mặc định"
+    return adv

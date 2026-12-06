@@ -1,0 +1,163 @@
+"""SQLite storage for incidents in local development."""
+
+import json
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+SCHEMA = """
+create table if not exists su_co (
+    id integer primary key,
+    can_ho text not null,
+    trang_thai text not null,
+    bang_chung text not null,
+    phan_tich text not null,
+    de_xuat text not null,
+    quyet_dinh text,
+    quyet_dinh_luc text,
+    quyet_dinh_boi text,
+    ly_do_quyet_dinh text,
+    ket_qua_thuc_thi text,
+    ly_do_thuc_thi text,
+    updated_at text
+);
+create index if not exists su_co_trang_thai_id on su_co (trang_thai, id desc);
+create index if not exists su_co_can_ho_id on su_co (can_ho, id desc);
+create table if not exists su_co_audit (
+    id integer primary key,
+    su_co_id integer not null references su_co(id),
+    hanh_dong text not null,
+    nguoi_thuc_hien text not null,
+    du_lieu text not null,
+    created_at text not null default current_timestamp
+);
+"""
+
+_JSON_COLUMNS = ("bang_chung", "phan_tich")
+
+
+@contextmanager
+def _connect(path: str) -> Iterator[sqlite3.Connection]:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("pragma foreign_keys = on")
+        db.executescript(SCHEMA)
+        yield db
+
+
+def _serialize(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        **dict(row),
+        "bang_chung": json.loads(row["bang_chung"]),
+        "phan_tich": json.loads(row["phan_tich"]),
+    }
+
+
+def _audit(db: sqlite3.Connection, incident_id: int, action: str, actor: str, payload: dict) -> None:
+    db.execute(
+        "insert into su_co_audit (su_co_id, hanh_dong, nguoi_thuc_hien, du_lieu) values (?, ?, ?, ?)",
+        (incident_id, action, actor, json.dumps(payload, ensure_ascii=False)),
+    )
+
+
+def create(path: str, row: dict, actor: str) -> dict:
+    with _connect(path) as db:
+        insert = db.execute(
+            """insert into su_co (can_ho, trang_thai, bang_chung, phan_tich, de_xuat)
+               values (?, ?, ?, ?, ?)""",
+            (
+                row["can_ho"],
+                row["trang_thai"],
+                json.dumps(row["bang_chung"], ensure_ascii=False),
+                json.dumps(row["phan_tich"], ensure_ascii=False),
+                row["de_xuat"],
+            ),
+        )
+        incident_id = insert.lastrowid
+        _audit(db, incident_id, "tao_su_co", actor, {"trang_thai": row["trang_thai"]})
+        return {"id": incident_id, **row}
+
+
+def get(path: str, incident_id: int) -> dict | None:
+    with _connect(path) as db:
+        record = db.execute("select * from su_co where id = ?", (incident_id,)).fetchone()
+        return _serialize(record) if record is not None else None
+
+
+def list_incidents(
+    path: str,
+    *,
+    apartment: str | None = None,
+    status: str | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    limit: int,
+) -> list[dict]:
+    filters = [
+        ("can_ho = ?", apartment),
+        ("trang_thai = ?", status),
+        ("quyet_dinh_luc >= ?", start.astimezone(UTC).isoformat(timespec="microseconds") if start else None),
+        ("quyet_dinh_luc <= ?", end.astimezone(UTC).isoformat(timespec="microseconds") if end else None),
+    ]
+    where = " and ".join(clause for clause, value in filters if value is not None) or "1=1"
+    params = [value for _, value in filters if value is not None]
+    with _connect(path) as db:
+        rows = db.execute(f"select * from su_co where {where} order by id desc limit ?", (*params, limit))
+        return [_serialize(row) for row in rows]
+
+
+def update_pending(path: str, incident_id: int, version: int, patch: dict) -> dict | None:
+    """Cập nhật sự cố đang chờ duyệt nếu phan_tich.phien_ban vẫn bằng `version`.
+
+    Trả None khi sự cố không còn chờ duyệt hoặc đã bị nơi khác sửa trước (optimistic lock).
+    """
+    with _connect(path) as db:
+        db.execute("begin immediate")
+        record = db.execute(
+            "select * from su_co where id = ? and trang_thai = 'cho_phe_duyet'", (incident_id,)
+        ).fetchone()
+        if record is None:
+            return None
+        row = _serialize(record)
+        if int(row["phan_tich"].get("phien_ban") or 0) != version:
+            return None
+        values = {
+            field: json.dumps(value, ensure_ascii=False) if field in _JSON_COLUMNS else value
+            for field, value in patch.items()
+        }
+        columns = ", ".join(f"{field} = ?" for field in values)
+        db.execute(f"update su_co set {columns} where id = ?", (*values.values(), incident_id))
+        return {**row, **patch}
+
+
+def decide(
+    path: str,
+    incident_id: int,
+    action: str,
+    actor: str,
+    build_patch: Callable[[dict | None, bool], tuple[dict, dict]],
+) -> dict:
+    with _connect(path) as db:
+        db.execute("begin immediate")
+        record = db.execute("select * from su_co where id = ?", (incident_id,)).fetchone()
+        row = _serialize(record) if record is not None else None
+        recently_executed = False
+        if row and action == "dong_y":
+            since = (datetime.now(UTC) - timedelta(minutes=5)).isoformat(timespec="microseconds")
+            recently_executed = (
+                db.execute(
+                    """select 1 from su_co where can_ho = ? and trang_thai = 'da_duyet'
+                   and ket_qua_thuc_thi = 'da_thuc_thi' and quyet_dinh_luc >= ? limit 1""",
+                    (row["can_ho"], since),
+                ).fetchone()
+                is not None
+            )
+        patch, audit = build_patch(row, recently_executed)
+        columns = ", ".join(f"{field} = ?" for field in patch)
+        db.execute(f"update su_co set {columns} where id = ?", (*patch.values(), incident_id))
+        _audit(db, incident_id, action, actor, audit)
+        return {**row, **patch}

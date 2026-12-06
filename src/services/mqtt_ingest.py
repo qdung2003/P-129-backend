@@ -1,0 +1,377 @@
+"""
+src/services/mqtt_ingest.py
+===========================
+Dịch vụ tiếp nhận, giải mã và kiểm tra tính toàn vẹn của dữ liệu cảm biến
+từ giao thức MQTT (Broker: Mosquitto, HiveMQ, EMQX...).
+
+Chức năng chính:
+1. Tiếp nhận payload MQTT dạng chuỗi JSON, bytes hoặc dict.
+2. Tự động trích xuất mã vị trí từ MQTT topic nếu payload không chứa (vd: "building/1/sensors").
+   Mã vị trí = sensor.apartment_id trên Supabase: "0" = hành lang chung (lobby),
+   "1".."4" = căn hộ (apartment.apartment_id).
+3. Chuẩn hóa tên trường (hỗ trợ cả tiếng Anh lẫn tiếng Việt).
+4. Phát hiện mất kết nối cảm biến (đầu dò None, heartbeat timeout, cờ offline). Đầu dò None:
+   không đưa bản tin vào phát hiện, nhưng các đầu dò còn lại vẫn được lưu (so_do_luu).
+5. Kiểm tra tính hợp lý vật lý (phát hiện hỏng hóc phần cứng/chập mạch).
+6. Đóng gói thành `DuLieuCamBien` chuẩn cho Pipeline Bước 2.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from src.config import get_settings
+from src.models.schemas import DuLieuCamBien
+
+log = logging.getLogger(__name__)
+settings = get_settings()
+
+
+class TrangThaiKetNoi(StrEnum):
+    """Trạng thái kết nối và toàn vẹn của cảm biến IoT."""
+
+    BINH_THUONG = "binh_thuong"
+    MAT_KET_NOI = "mat_ket_noi"  # Cảm biến mất tín hiệu / offline / timeout
+    LOI_DU_LIEU = "loi_du_lieu"  # Payload hỏng, sai định dạng JSON, thiếu trường
+    NGOAI_LE_PHAN_CUNG = "ngoai_le_phan_cung"  # Giá trị vượt ngưỡng vật lý (nghi hỏng cảm biến)
+
+
+class KetQuaTiepNhanMQTT(BaseModel):
+    """Kết quả xử lý 1 bản tin MQTT."""
+
+    thanh_cong: bool = Field(description="True nếu dữ liệu sẵn sàng cho Bước 2")
+    trang_thai: TrangThaiKetNoi
+    thong_bao: str
+    can_ho: str = ""
+    sensor_row: dict[str, Any] | None = None
+    du_lieu_cam_bien: DuLieuCamBien | None = None
+    # Số đo để lưu sensor_data_second (timestamp, can_ho, 4 cột cảm biến). Thành công: = sensor_row.
+    # Thiếu đầu dò nhưng phần còn lại hợp lệ: cột thiếu = None, vẫn lưu dù không đưa vào phát hiện.
+    so_do_luu: dict[str, Any] | None = None
+    chi_tiet_loi: dict[str, Any] = Field(default_factory=dict)
+
+
+def _chuan_hoa_ten_truong(data: dict[str, Any]) -> dict[str, Any]:
+    """Map các alias tiếng Anh hoặc tên biến phổ biến về chuẩn schema tiếng Việt."""
+    mapping = {
+        # Căn hộ
+        "apartment": "can_ho",
+        "apartment_id": "can_ho",  # cột của bảng apartment / sensor
+        "room": "can_ho",
+        "ma_can_ho": "can_ho",
+        # Nhiệt độ
+        "temp_c": "nhiet_do_C",
+        "temp": "nhiet_do_C",
+        "temperature": "nhiet_do_C",
+        "nhiet_do": "nhiet_do_C",
+        # Khói
+        "smoke_ppm": "khoi_ppm",
+        "smoke": "khoi_ppm",
+        "khoi": "khoi_ppm",
+        # Gas
+        "gas_lel": "gas_pct_lel",
+        "gas_pct": "gas_pct_lel",
+        "gas": "gas_pct_lel",
+        "lpg": "gas_pct_lel",
+        # Nước
+        "water_cm": "muc_nuoc_cm",
+        "water": "muc_nuoc_cm",
+        "muc_nuoc": "muc_nuoc_cm",
+        "nuoc": "muc_nuoc_cm",  # scripts/simulate_fire_local.py
+        # Timestamp
+        "send_at": "timestamp",
+        "time": "timestamp",
+        "thoi_gian": "timestamp",
+    }
+    ket_qua = {}
+    for k, v in data.items():
+        ten_moi = mapping.get(k, k)
+        ket_qua[ten_moi] = v
+    return ket_qua
+
+
+CAC_COT_CAM_BIEN = ("nhiet_do_C", "khoi_ppm", "gas_pct_lel", "muc_nuoc_cm")
+
+
+def _gioi_han_vat_ly() -> dict[str, tuple[float, float]]:
+    return {
+        "nhiet_do_C": settings.gioi_han_nhiet_do,
+        "khoi_ppm": settings.gioi_han_khoi,
+        "gas_pct_lel": settings.gioi_han_gas,
+        "muc_nuoc_cm": settings.gioi_han_muc_nuoc,
+    }
+
+
+def _so_do_mot_phan(
+    data: dict[str, Any],
+    can_ho: str,
+    cot_mat: list[str],
+    now_dt: datetime | None,
+    max_delay_seconds: float,
+) -> dict[str, Any] | None:
+    """Bản tin thiếu một số đầu dò: số đo để vẫn lưu sensor_data_second, cột thiếu = None.
+
+    Không lưu (None) khi không còn đầu dò nào, hoặc phần còn lại không qua đúng các bước kiểm
+    tra của bản tin đầy đủ: không phải số, ngoài giới hạn vật lý, bản tin quá cũ.
+    """
+    if len(cot_mat) == len(CAC_COT_CAM_BIEN):
+        return None
+    gioi_han = _gioi_han_vat_ly()
+    so_do: dict[str, Any] = {"can_ho": can_ho}
+    for cot in CAC_COT_CAM_BIEN:
+        if cot in cot_mat:
+            so_do[cot] = None
+            continue
+        try:
+            val = float(data[cot])
+        except (ValueError, TypeError):
+            return None
+        gt_min, gt_max = gioi_han[cot]
+        if not gt_min <= val <= gt_max:
+            return None
+        so_do[cot] = val
+    if not data.get("timestamp"):
+        so_do["timestamp"] = datetime.now(UTC).isoformat()
+    elif _kiem_tra_timestamp_timeout(str(data["timestamp"]), now_dt, max_delay_seconds)[0]:
+        so_do["timestamp"] = str(data["timestamp"])
+    else:
+        return None
+    return so_do
+
+
+def _trich_xuat_can_ho_tu_topic(topic: str) -> str | None:
+    """Trích xuất mã căn hộ từ topic dạng:
+    - 'building/1/sensors'
+    - 'iot/sensors/1'
+    - 'apartments/1/telemetry'
+    """
+    if not topic:
+        return None
+    patterns = [
+        r"(?:building|apartments?|can_ho|sensors?)/([A-Za-z0-9_-]+)(?:/|$)",
+        r"^([A-Za-z0-9_-]+)/telemetry",
+    ]
+    for p in patterns:
+        m = re.search(p, topic)
+        if m:
+            val = m.group(1)
+            # Bỏ qua từ khóa generic
+            if val.lower() not in {"sensors", "telemetry", "data", "status", "events"}:
+                return val
+    return None
+
+
+def _kiem_tra_timestamp_timeout(
+    ts_str: str,
+    now_dt: datetime | None = None,
+    max_delay_seconds: float = 300.0,
+) -> tuple[bool, str]:
+    """Kiểm tra timestamp bản tin có quá cũ (heartbeat timeout) không.
+
+    Không parse được thì trả False: các bước sau (rule T1/T2/T3, lưu sensor_data_second) đều
+    cần thời điểm hợp lệ, để lọt qua sẽ ném lỗi giữa luồng xử lý.
+    """
+    dt_msg = _doc_thoi_diem(ts_str)
+    if dt_msg is None:
+        return False, f"Thời điểm bản tin sai định dạng ISO 8601: {ts_str[:40]!r}"
+
+    if now_dt is None:
+        now_dt = datetime.now(UTC)
+    elif now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+
+    chenh_lech = (now_dt - dt_msg).total_seconds()
+    if chenh_lech > max_delay_seconds:
+        return False, f"Bản tin bị trễ {chenh_lech:.1f}s (> {max_delay_seconds}s) - nghi mất kết nối"
+    return True, ""
+
+
+def _doc_thoi_diem(ts_str: str) -> datetime | None:
+    """ISO 8601 → datetime có múi giờ (thiếu múi giờ coi là UTC); sai định dạng → None."""
+    try:
+        dt_msg = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt_msg if dt_msg.tzinfo else dt_msg.replace(tzinfo=UTC)
+
+
+def tiep_nhan_tin_nhan_mqtt(
+    topic: str,
+    payload: str | bytes | dict[str, Any],
+    now_dt: datetime | None = None,
+    max_delay_seconds: float = 300.0,
+) -> KetQuaTiepNhanMQTT:
+    """
+    Hàm xử lý tiếp nhận thông điệp cảm biến từ MQTT.
+    """
+    # 1. Kiểm tra payload rỗng
+    if payload is None or payload == "" or payload == b"":
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.MAT_KET_NOI,
+            thong_bao="Payload MQTT rỗng - mất tín hiệu từ thiết bị",
+            chi_tiet_loi={"topic": topic, "reason": "empty_payload"},
+        )
+
+    # 2. Parse JSON
+    data: dict[str, Any]
+    if isinstance(payload, dict):
+        data = payload.copy()
+    elif isinstance(payload, (str, bytes)):
+        try:
+            raw_str = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+            data = json.loads(raw_str)
+            if not isinstance(data, dict):
+                return KetQuaTiepNhanMQTT(
+                    thanh_cong=False,
+                    trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+                    thong_bao="Payload MQTT không phải đối tượng JSON hợp lệ",
+                    chi_tiet_loi={"topic": topic, "raw": raw_str},
+                )
+        except Exception as e:
+            return KetQuaTiepNhanMQTT(
+                thanh_cong=False,
+                trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+                thong_bao=f"Lỗi cú pháp JSON: {e}",
+                chi_tiet_loi={"topic": topic, "error": str(e)},
+            )
+    else:
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+            thong_bao="Kiểu dữ liệu payload không được hỗ trợ",
+        )
+
+    # 3. Chuẩn hóa tên trường
+    data = _chuan_hoa_ten_truong(data)
+
+    # 4. Kiểm tra cờ trạng thái kết nối trực tiếp (Device status telemetry)
+    trang_thai_thiet_bi = str(data.get("status", "")).lower()
+    co_ket_noi = data.get("connected", True)
+    if trang_thai_thiet_bi in {"disconnected", "offline", "lost", "mat_ket_noi"} or co_ket_noi is False:
+        can_ho_info = data.get("can_ho") or _trich_xuat_can_ho_tu_topic(topic) or "UNKNOWN"
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.MAT_KET_NOI,
+            can_ho=can_ho_info,
+            thong_bao=f"Thiết bị căn hộ {can_ho_info} thông báo mất kết nối mạng",
+            chi_tiet_loi={"status": trang_thai_thiet_bi, "topic": topic},
+        )
+
+    # 5. Xác định mã căn hộ
+    if not data.get("can_ho"):
+        can_ho_topic = _trich_xuat_can_ho_tu_topic(topic)
+        if can_ho_topic:
+            data["can_ho"] = can_ho_topic
+        else:
+            return KetQuaTiepNhanMQTT(
+                thanh_cong=False,
+                trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+                thong_bao="Thiếu thông tin căn hộ (can_ho) trong cả payload và topic MQTT",
+                chi_tiet_loi={"topic": topic, "payload": data},
+            )
+
+    can_ho = str(data["can_ho"])
+
+    # 6. Kiểm tra mất kết nối đầu dò (Các giá trị cảm biến bị None/null)
+    cac_dau_do_mat_ket_noi = []
+    for cot in CAC_COT_CAM_BIEN:
+        if cot not in data or data[cot] is None:
+            cac_dau_do_mat_ket_noi.append(cot)
+
+    if cac_dau_do_mat_ket_noi:
+        # Không đưa vào phát hiện, nhưng các đầu dò còn lại vẫn được lưu (cột hỏng = NULL).
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.MAT_KET_NOI,
+            can_ho=can_ho,
+            thong_bao=f"Phát hiện mất kết nối đầu dò cảm biến: {', '.join(cac_dau_do_mat_ket_noi)}",
+            so_do_luu=_so_do_mot_phan(data, can_ho, cac_dau_do_mat_ket_noi, now_dt, max_delay_seconds),
+            chi_tiet_loi={"dau_do_loi": cac_dau_do_mat_ket_noi, "can_ho": can_ho},
+        )
+
+    # 7. Kiểm tra kiểu số của cảm biến
+    for cot in CAC_COT_CAM_BIEN:
+        try:
+            data[cot] = float(data[cot])
+        except (ValueError, TypeError):
+            return KetQuaTiepNhanMQTT(
+                thanh_cong=False,
+                trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+                can_ho=can_ho,
+                thong_bao=f"Giá trị cảm biến '{cot}' không phải số hợp lệ: {data[cot]}",
+                chi_tiet_loi={"cot": cot, "gia_tri": data[cot]},
+            )
+
+    # 8. Kiểm tra giới hạn vật lý hợp lý (Phát hiện chập mạch, đứt dây)
+    cac_cot_ngoai_le = {}
+    for cot, (gt_min, gt_max) in _gioi_han_vat_ly().items():
+        val = data[cot]
+        if not (gt_min <= val <= gt_max):
+            cac_cot_ngoai_le[cot] = {"gia_tri": val, "gioi_han": (gt_min, gt_max)}
+
+    if cac_cot_ngoai_le:
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.NGOAI_LE_PHAN_CUNG,
+            can_ho=can_ho,
+            thong_bao="Giá trị cảm biến vượt giới hạn vật lý, nghi lỗi phần cứng / chập cảm biến",
+            chi_tiet_loi=cac_cot_ngoai_le,
+        )
+
+    # 9. Kiểm tra timestamp & Heartbeat Timeout
+    if "timestamp" not in data or not data["timestamp"]:
+        data["timestamp"] = datetime.now(UTC).isoformat()
+    elif _doc_thoi_diem(str(data["timestamp"])) is None:
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+            can_ho=can_ho,
+            thong_bao="Thời điểm bản tin sai định dạng ISO 8601",
+            chi_tiet_loi={"timestamp": str(data["timestamp"])[:40]},
+        )
+    else:
+        hop_le, msg = _kiem_tra_timestamp_timeout(str(data["timestamp"]), now_dt, max_delay_seconds)
+        if not hop_le:
+            return KetQuaTiepNhanMQTT(
+                thanh_cong=False,
+                trang_thai=TrangThaiKetNoi.MAT_KET_NOI,
+                can_ho=can_ho,
+                thong_bao=msg,
+                chi_tiet_loi={"timestamp": data["timestamp"], "timeout": True},
+            )
+
+    # 10. Tạo DuLieuCamBien chuẩn hóa
+    try:
+        obj = DuLieuCamBien(
+            timestamp=str(data["timestamp"]),
+            can_ho=can_ho,
+            nhiet_do_C=float(data["nhiet_do_C"]),
+            khoi_ppm=float(data["khoi_ppm"]),
+            gas_pct_lel=float(data["gas_pct_lel"]),
+            muc_nuoc_cm=float(data["muc_nuoc_cm"]),
+        )
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=True,
+            trang_thai=TrangThaiKetNoi.BINH_THUONG,
+            thong_bao="Tiếp nhận và chuẩn hóa dữ liệu MQTT thành công",
+            can_ho=can_ho,
+            sensor_row=obj.model_dump(),
+            du_lieu_cam_bien=obj,
+            so_do_luu=obj.model_dump(),
+        )
+    except Exception as e:
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+            can_ho=can_ho,
+            thong_bao=f"Lỗi chuyển đổi Pydantic DuLieuCamBien: {e}",
+            chi_tiet_loi={"error": str(e)},
+        )

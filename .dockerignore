@@ -1,0 +1,54 @@
+# Lưu ý cú pháp: pattern KHÔNG có `**/` chỉ khớp ở thư mục gốc (vd `*.md` không
+# khớp `prompts/x.md`). Muốn khớp mọi cấp phải viết `**/pattern`.
+
+# Git / môi trường / secret
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.venv
+.chrome-preview/
+.upstream-workofminh/
+
+# Cache Python ở MỌI cấp (src/__pycache__ ...)
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.pytest_cache
+.ruff_cache
+.mypy_cache
+
+# Log AI của nhóm: chứa prompt, input/output tool, tên sinh viên — KHÔNG được vào image
+.ai-log/
+
+# Cấu hình AI tool / IDE / CI — chỉ dùng lúc dev
+.agents/
+.claude/
+.codex/
+.cursor/
+.gemini/
+.github/
+.vscode/
+.idea/
+skills-lock.json
+
+# Không cần để chạy server (frontend build riêng — node_modules rất nặng)
+frontend/
+docs/
+presentation/
+eval/
+tests/
+scripts/
+data/
+*.md
+Makefile
+pytest.ini
+ruff.toml
+.dockerignore
+Dockerfile
+docker-compose.yml
+
+# Prompt (.md) PHẢI có trong image — load_prompt() đọc lúc chạy. Đặt cuối file để
+# luôn thắng các pattern loại trừ phía trên.
+!prompts/*.md

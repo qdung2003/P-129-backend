@@ -1,0 +1,55 @@
+# Render Blueprint — backend FastAPI (Docker)
+# Docs: https://render.com/docs/blueprint-spec
+# Dashboard: New + > Blueprint > chọn repo này > Apply.
+services:
+  - type: web
+    name: p129-sentineliot-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      # Tắt simulator demo src/demo/ (mặc định bật): frontend không dùng /api/v1/demo/*,
+      # để chạy nền chỉ tốn CPU/RAM gói free và token LLM (DEMO_USE_LLM).
+      - key: DEMO_ENABLED
+        value: "false"
+      # Bắt buộc: domain frontend trên Vercel, nhiều origin cách nhau bởi dấu phẩy.
+      # Vd: https://p129-sentineliot.vercel.app
+      - key: CORS_ORIGINS
+        sync: false
+      # Tuỳ chọn: regex cho preview deployment của Vercel.
+      # Vd: ^https://p129-sentineliot-[a-z0-9-]+\.vercel\.app$
+      - key: CORS_ORIGIN_REGEX
+        sync: false
+      # Cần cho /api/v1/chat (agent) và LLM phân tích/tư vấn sự cố.
+      - key: OPENAI_API_KEY
+        sync: false
+      # Backend ghi sự cố/quyết định trực tiếp vào Supabase.
+      - key: SUPABASE_URL
+        value: https://vjmkdeskbmeqbxrnjirk.supabase.co
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # Kết nối Postgres của Supabase (Session pooler) cho bảng số đo sensor_data_second /
+      # sensor_data_minute. Dashboard đọc số đo qua backend; RAM trống (không có MQTT trên
+      # Render) thì backend đọc sensor_data_second — thiếu DB_HOST thì /telemetry/* trả 503.
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: MODEL_CLASSIFY
+        value: gpt-6-luna
+      - key: MODEL_GENERATE
+        value: gpt-4o
+      - key: MODEL_JUDGE
+        value: gpt-4o-mini
