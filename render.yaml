@@ -16,6 +16,21 @@ services:
         value: production
       - key: LOG_LEVEL
         value: INFO
+      # Render và simulator phải dùng cùng broker cloud; không dùng localhost.
+      - key: MQTT_ENABLED
+        value: "true"
+      - key: MQTT_BROKER_HOST
+        sync: false
+      - key: MQTT_BROKER_PORT
+        value: "8883"
+      - key: MQTT_TLS
+        value: "true"
+      - key: MQTT_USERNAME
+        sync: false
+      - key: MQTT_PASSWORD
+        sync: false
+      - key: MQTT_TOPIC_SUBSCRIBE
+        value: building/+/sensors
       # Tắt simulator demo src/demo/ (mặc định bật): frontend không dùng /api/v1/demo/*,
       # để chạy nền chỉ tốn CPU/RAM gói free và token LLM (DEMO_USE_LLM).
       - key: DEMO_ENABLED

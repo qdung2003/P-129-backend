@@ -18,6 +18,7 @@ from pydantic import BaseModel
 
 from src.agents.graph import agent
 from src.api.auth import ROLE_BQL, CurrentUser, require_bql, require_user, scope_apartment
+from src.config import get_settings
 from src.models.incidents import (
     CanhBaoRequest,
     DecisionResponse,
@@ -132,7 +133,14 @@ async def chat_resume(request: ResumeRequest) -> ChatResponse:
 @router.get("/status")
 async def agent_status():
     """Kiểm tra trạng thái agent."""
-    return {"status": "ready", "agent": "LangGraph Agent v2.0"}
+    settings = get_settings()
+    has_key = bool(settings.openai_api_key.strip())
+    return {
+        "status": "ready",
+        "agent": "LangGraph Agent v2.0",
+        "llm_mode": "configured" if has_key else "offline",
+        "incident_analysis_llm": settings.incident_analysis_llm and has_key,
+    }
 
 
 def _store_error(exc: SupabaseStoreError) -> HTTPException:
@@ -281,6 +289,7 @@ class MqttPayloadRequest(BaseModel):
     topic: str = "building/1/sensors"
     payload: dict[str, Any]
     tu_dong_tao_su_co: bool = True
+    chay_hoc_may: bool = False
 
 
 @router.post("/telemetry/mqtt")
@@ -290,12 +299,13 @@ async def xu_ly_telemetry_mqtt(
 ):
     """
     Tiếp nhận bản tin cảm biến IoT thời gian thực (giả lập hoặc truyền qua HTTP/MQTT),
-    phát hiện bất thường đơn cảm biến kết hợp Rule-Threshold và mô hình Isolation Forest.
+    phát hiện bất thường bằng Rule-Threshold. Chỉ tính thêm Isolation Forest khi
+    chay_hoc_may=true, áp dụng riêng cho yêu cầu này, không bật tự động cho MQTT.
 
     Nếu bật tu_dong_tao_su_co, số đo còn đi qua incident_pipeline: tương quan theo cửa sổ,
     chỉ mở sự cố ở mức Cao/Khẩn cấp, gộp các bản tin cùng đợt cảnh báo vào một sự cố.
 
-    Bắt buộc token BQL: số đo gửi vào đây mở được sự cố Khẩn cấp (tự thực thi khi quá hạn)
+    Bắt buộc token BQL: số đo gửi vào đây mở được sự cố Khẩn cấp (hành động vẫn chờ BQL duyệt)
     và được lưu sensor_data_second. Thiết bị thật gửi qua MQTT, không qua endpoint này.
     """
     from src.services.mqtt_service import xu_ly_dong_cam_bien_realtime
@@ -305,6 +315,7 @@ async def xu_ly_telemetry_mqtt(
         xu_ly_dong_cam_bien_realtime,
         topic=request.topic,
         payload=request.payload,
+        chay_hoc_may=request.chay_hoc_may,
     )
 
     if request.tu_dong_tao_su_co and ket_qua.get("thanh_cong") and ket_qua.get("du_lieu_goc"):
@@ -325,7 +336,7 @@ async def xu_ly_telemetry_mqtt(
 
 @router.get("/telemetry/models")
 def lay_danh_sach_models():
-    """Liệt kê danh sách các mô hình Isolation Forest đã nạp cho các căn hộ."""
+    """Liệt kê model đã nạp; xem danh sách không tự nạp model từ ổ đĩa."""
     from src.agents.nodes.detect_anomaly import lay_quan_ly_model
 
     qm = lay_quan_ly_model()
@@ -344,6 +355,7 @@ def lay_danh_sach_models():
         )
 
     return {
+        "che_do_hoc_may": "thu_cong",
         "so_luong_model": len(danh_sach),
         "danh_sach": danh_sach,
     }
@@ -351,7 +363,7 @@ def lay_danh_sach_models():
 
 @router.post("/telemetry/models/reload")
 def reload_models(_nguoi_goi: Annotated[str, Depends(require_bql)]):
-    """Nạp lại toàn bộ file model .joblib mà không cần khởi động lại server (chỉ BQL)."""
+    """Chủ động nạp model vào RAM (chỉ BQL); không bật dự đoán tự động."""
     from src.agents.nodes.detect_anomaly import lay_quan_ly_model
 
     qm = lay_quan_ly_model()

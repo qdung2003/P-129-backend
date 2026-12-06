@@ -12,7 +12,9 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from src.agents.guardrails import guardrails
+from src.agents.offline import offline_generate
 from src.agents.state import AgentState
+from src.config import get_settings
 from src.models.schemas import FinalAnswer
 from src.services.llm import get_llm
 
@@ -35,6 +37,8 @@ Chỉ dùng dữ kiện trong tool trace. Thiếu thì nói thiếu. confidence 
 
 async def llm_generate(state: AgentState, partial: bool = False) -> FinalAnswer:
     """Default generate_fn — model mạnh (generate tier) vì đây là đầu ra chính."""
+    if not get_settings().openai_api_key.strip():
+        return await offline_generate(state, partial=partial)
     llm = get_llm("generate").with_structured_output(FinalAnswer)
     trace = "\n".join(f"- {t['tool']}({t['args']}) -> {t['output']}" for t in state.get("tool_trace", []))
     partial_note = (

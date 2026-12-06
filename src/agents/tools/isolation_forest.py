@@ -91,13 +91,9 @@ def _doc_thoi_gian(timestamp: str) -> datetime:
 
 @dataclass
 class QuanLyModel:
-    """Nạp và giữ gói model của mọi vị trí trong bộ nhớ.
-    Khởi tạo 1 lần khi ứng dụng khởi động (src/main.py), KHÔNG khởi tạo lại mỗi số đo."""
+    """Giữ gói model trong bộ nhớ; chỉ nạp khi gọi nap_lai_tat_ca() chủ động."""
 
     _models: dict = field(default_factory=dict, init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        self.nap_lai_tat_ca()
 
     def nap_lai_tat_ca(self) -> None:
         """Quét settings.model_dir, nạp mọi file .joblib. Gọi lại sau khi

@@ -23,9 +23,9 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from src.agents.nodes.detect_anomaly import hop_nhat_buoc2, lay_quan_ly_model
+from src.agents.nodes.detect_anomaly import hop_nhat_buoc2, tinh_do_la
 from src.agents.tools.isolation_forest import mo_ta_do_la
-from src.agents.tools.rule_threshold import kiem_tra_rule, trung_binh_gan_nhat
+from src.agents.tools.rule_threshold import kiem_tra_rule
 from src.config import get_settings
 from src.models.schemas import (
     DuLieuCamBien,
@@ -112,11 +112,13 @@ def xu_ly_dong_cam_bien_realtime(
     payload: str | bytes | dict[str, Any],
     now_dt: datetime | None = None,
     su_co_callback: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    chay_hoc_may: bool = False,
 ) -> dict[str, Any]:
     """
     HÀM CỐT LÕI GHÉP NỐI:
     Nhận tin nhắn MQTT thời gian thực -> Tiếp nhận & Kiểm tra toàn vẹn
-    -> Dự đoán bằng Isolation Forest của căn hộ + Rule cứng
+    -> Rule cứng; chỉ tính thêm Isolation Forest khi chay_hoc_may=True
     -> Trả về kết quả phát hiện bất thường đơn cảm biến.
     """
     # 1. Tiếp nhận và giải mã bản tin MQTT
@@ -153,8 +155,7 @@ def xu_ly_dong_cam_bien_realtime(
     so_do_gan_nhat.them(row, ket_qua_rule)
 
     # 3. Độ lạ so với hồ sơ của vị trí (chỉ là bằng chứng, không đổi mức)
-    quan_ly_model = lay_quan_ly_model()
-    ket_qua_if: KetQuaIsolationForest = quan_ly_model.du_doan(row, trung_binh_gan_nhat(row.can_ho))
+    ket_qua_if: KetQuaIsolationForest = tinh_do_la(row, chay_hoc_may=chay_hoc_may)
 
     # 4. Mức = mức rule, kèm độ lạ
     ket_qua_buoc2 = hop_nhat_buoc2(row, ket_qua_rule, ket_qua_if)
@@ -301,8 +302,10 @@ class MQTTListenerService:
             self._connected = False
             log.warning("Kết nối MQTT Broker thất bại với mã lỗi rc=%s", rc)
 
-    def _on_disconnect(self, client, userdata, rc, properties=None):
+    def _on_disconnect(self, client, userdata, disconnect_flags, reason_code=None, properties=None):
         self._connected = False
+        # Paho v2 truyền cả disconnect_flags và reason_code; v1 chỉ truyền rc.
+        rc = reason_code if reason_code is not None else disconnect_flags
         log.warning("Đã ngắt kết nối khỏi MQTT Broker (rc=%s)", rc)
 
     def _on_message(self, client, userdata, msg):

@@ -6,10 +6,9 @@
 - Gộp theo đợt cảnh báo: mỗi căn một sự cố cho tới khi số đo về bình thường. Sự cố đang
   chờ được nâng mức Cao → Khẩn cấp khi bằng chứng mới nặng hơn; nếu sự cố của đợt đã
   được quyết định mà mức mới cao hơn thì mở sự cố mới.
-- Hết hạn duyệt: Khẩn cấp quá hạn → hệ thống tự thực thi hành động mô phỏng được phép, kể cả
-  sự cố Khẩn cấp đã bị đánh dấu quá hạn mà không còn thời hạn (do backend chạy cách xử lý khác
-  ghi vào cùng kho). Cao quá hạn → nâng ưu tiên lên Khẩn cấp và nhắc BQL; quá hạn lần nữa chỉ
-  đánh dấu. Mức Cao KHÔNG BAO GIỜ tự thực thi (docs/detection_architecture.md §4.1).
+- Hết hạn duyệt không được coi là đồng ý: Khẩn cấp chỉ đánh dấu quá hạn và nhắc BQL;
+  Cao nâng ưu tiên lên Khẩn cấp, nhắc BQL rồi đánh dấu nếu quá hạn lần nữa.
+  Hành động đề xuất luôn chờ BQL quyết định duyệt hoặc từ chối.
 - Phân tích LLM chạy nền, chỉ BQL thấy; cư dân nhận bản tóm tắt local.
 
 Trạng thái đợt cảnh báo giữ trong bộ nhớ nên chỉ đúng với một process (giống khoá phiên
@@ -40,7 +39,9 @@ from src.services.sensor_detection import BoPhatHienCamBien
 
 logger = logging.getLogger("ai20k.incident_pipeline")
 
-ACTOR_HET_HAN = "he_thong_timeout"
+THONG_BAO_CHO_BQL = (
+    "BQL quyết định duyệt hoặc từ chối hành động đề xuất. Hết thời gian chờ không được coi là đồng ý."
+)
 _HANG_MUC = {"cao": 1, "khan_cap": 2}
 _SO_LAN_THU_CAP_NHAT = 3
 
@@ -346,27 +347,15 @@ async def quet_het_han(now: datetime | None = None) -> int:
     for su_co in await incident_store.list_pending(limit=200):
         hitl = su_co["phan_tich"].get("hitl") or {}
         han = _doc_thoi_gian(hitl.get("han_duyet_luc"))
-        # Khẩn cấp đã bị đánh dấu quá hạn và bị xóa thời hạn (backend chạy cách xử lý "không tự thực
-        # thi" ghi vào cùng kho) vẫn là quá hạn: bỏ qua thì sự cố treo mãi ở trạng thái chờ duyệt.
-        khan_cap_mat_han = han is None and hitl.get("muc_do") == "khan_cap" and bool(hitl.get("qua_han_duyet"))
-        if not khan_cap_mat_han and (han is None or now < han):
+        if han is None or now < han:
             continue
         su_kien_id = su_co["su_kien_id"]
         try:
             if hitl.get("muc_do") == "khan_cap":
-                wait = hitl.get("thoi_gian_cho_giay") or get_settings().incident_wait_seconds
-                saved = await incident_store.decide(
-                    su_kien_id,
-                    "approve",
-                    actor=ACTOR_HET_HAN,
-                    reason=(
-                        f"Hết {wait} giây chờ ở mức Khẩn cấp mà BQL chưa quyết định; "
-                        "hệ thống thực thi hành động mô phỏng được phép."
-                    ),
-                )
-                logger.warning(
-                    "[HITL AUTO] Sự cố %s | căn %s | %s", su_kien_id, su_co["can_ho"], saved.get("ket_qua_thuc_thi")
-                )
+                ket_qua, _ = await _cap_nhat_co_thu_lai(su_kien_id, lambda current: _het_han_khan_cap(current, now))
+                if ket_qua != "da_cap_nhat":
+                    continue
+                logger.warning("[HITL OVERDUE] Sự cố %s | căn %s vẫn chờ BQL", su_kien_id, su_co["can_ho"])
             else:
                 ket_qua, _ = await _cap_nhat_co_thu_lai(su_kien_id, lambda current: _het_han_muc_cao(current, now))
                 if ket_qua != "da_cap_nhat":
@@ -379,6 +368,21 @@ async def quet_het_han(now: datetime | None = None) -> int:
             else:
                 logger.warning("Không xử lý được hết hạn sự cố %s: %s", su_kien_id, exc.detail)
     return so_xu_ly
+
+
+def _het_han_khan_cap(su_co: dict[str, Any], now: datetime) -> ThayDoi:
+    """Timeout chỉ đánh dấu/nhắc BQL, không ghi quyết định hoặc thực thi đề xuất."""
+    hitl = dict(su_co["phan_tich"].get("hitl") or {})
+    han = _doc_thoi_gian(hitl.get("han_duyet_luc"))
+    if hitl.get("muc_do") != "khan_cap" or han is None or now < han:
+        return None
+    hitl.update(
+        han_duyet_truoc=hitl.get("han_duyet_luc"),
+        han_duyet_luc=None,
+        qua_han_duyet=True,
+        thong_bao_bql="Đã quá hạn duyệt. " + THONG_BAO_CHO_BQL,
+    )
+    return {**su_co["phan_tich"], "hitl": hitl}, None
 
 
 def _het_han_muc_cao(su_co: dict[str, Any], now: datetime) -> ThayDoi:
@@ -396,14 +400,14 @@ def _het_han_muc_cao(su_co: dict[str, Any], now: datetime) -> ThayDoi:
             han_duyet_luc=_iso(now + timedelta(seconds=wait)),
             thong_bao_bql=(
                 "BQL chưa quyết định trong thời hạn của mức Cao: đã nâng ưu tiên lên Khẩn cấp. "
-                f"Mức Cao không tự thực thi; BQL có thêm {wait} giây."
+                f"Mức Cao không tự thực thi; BQL có thêm {wait} giây. " + THONG_BAO_CHO_BQL
             ),
         )
     else:
         hitl.update(
             qua_han_duyet=True,
             han_duyet_luc=None,
-            thong_bao_bql="Đã quá hạn hai lần. Mức Cao không tự thực thi — sự cố chờ BQL duyệt hoặc từ chối.",
+            thong_bao_bql="Đã quá hạn hai lần. " + THONG_BAO_CHO_BQL,
         )
     return {**su_co["phan_tich"], "hitl": hitl}, None
 

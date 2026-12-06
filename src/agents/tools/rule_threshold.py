@@ -301,6 +301,8 @@ def _tinh(can_ho: str, t: datetime) -> KetQuaRule:
     chi_tiet: dict[str, float] = {}
     for cot in CAC_COT:
         chuoi = _chuoi(so_do, cot)
+        if chuoi and (t - chuoi[-1][0]).total_seconds() > get_settings().khoang_cach_mau_toi_da_giay:
+            chuoi = []
         ngan_nhat = min(so_do_t1(BANG_T1[cot][-1].giay), so_do_t2(BANG_T2[cot][-1].giay))
         du_du_lieu[cot] = _doan_cuoi(chuoi, ngan_nhat) is not None
         toc_do = _do_doc(chuoi, cua_so_hien_thi)  # độ dốc 60 giây, chỉ để hiển thị

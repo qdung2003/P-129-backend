@@ -195,8 +195,15 @@ def _prompt(kq3: KetQuaBuoc3, level: MucNguyHiem, da_tu_dong: Iterable[str]) -> 
 # ----------------------------------------------------------------------
 # KIỂM TRA ĐẦU RA (guardrail bằng code, không tin LLM)
 # ----------------------------------------------------------------------
-_NEGATIONS = ("không", "đừng", "tránh", "cấm")
-_NEEDS_NEGATION = ("thang máy", "bật công tắc", "bấm công tắc", "bật điện", "bật lửa", "châm lửa", "đánh lửa")
+_DANGEROUS_PHRASES = re.compile(
+    r"thang máy|(?:bật|tắt|bật/tắt|bấm)\s+(?:công tắc(?: điện)?|điện|thiết bị điện)|"
+    r"(?:bật|châm|đánh|dùng)\s+lửa"
+)
+# Chỉ chấp nhận phủ định gắn trực tiếp với hành động, không phải ở chỗ khác trong dòng.
+_SAFE_PREFIX = re.compile(
+    r"(?:^|[\s,;.!?:])(?:không|đừng|cấm|tránh)(?:\s+(?:được|nên))?"
+    r"(?:\s+(?:sử dụng|dùng|đi|vào))?\s+$"
+)
 _MAX_LINE = 250
 
 
@@ -206,6 +213,8 @@ def _violations(out: _LLMOut) -> list[str]:
     texts = [out.giai_thich, *out.huong_dan_cu_dan, *(a.ly_do for a in out.hanh_dong_de_xuat)]
     for t in texts:
         low = t.lower()
+        if not t.strip():
+            bad.append("nội dung rỗng")
         if "http" in low or "www." in low or "@" in low:
             bad.append("chứa URL/email")
     for line in out.huong_dan_cu_dan:
@@ -215,9 +224,9 @@ def _violations(out: _LLMOut) -> list[str]:
         for num in re.findall(r"\d{3,}", line):
             if num not in PHONES_ALLOWED:
                 bad.append(f"số lạ '{num}' trong hướng dẫn")
-        for phrase in _NEEDS_NEGATION:
-            if phrase in low and not any(n in low for n in _NEGATIONS):
-                bad.append(f"cụm '{phrase}' không có phủ định")
+        for match in _DANGEROUS_PHRASES.finditer(low):
+            if not _SAFE_PREFIX.search(low[: match.start()]):
+                bad.append(f"cụm '{match.group()}' không có phủ định trực tiếp")
     return bad
 
 

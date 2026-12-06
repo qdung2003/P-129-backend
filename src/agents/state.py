@@ -56,6 +56,7 @@ class AgentState(TypedDict, total=False):
 
     # Input Bước 2: 1 bản tin cảm biến (DuLieuCamBien, từ MQTT hoặc POST /telemetry/mqtt)
     sensor_row: dict  # DuLieuCamBien.model_dump(), xem src/models/schemas.py
+    chay_hoc_may: bool  # Mặc định bỏ qua học máy; chỉ chạy cho yêu cầu chủ động bật.
 
     # Tool execution trace 2 nhánh của Bước 2, được điền SONG SONG bởi 2 node
     ket_qua_rule: dict  # KetQuaRule.model_dump()

@@ -20,6 +20,14 @@ def test_imports_and_prompts_are_standalone():
     assert "{{safeguards}}" not in build_system_prompt()
 
 
+def test_bundled_knowledge_returns_real_content():
+    from src.agents.tools.knowledge import search_knowledge
+
+    assert (BACKEND_DIR / "knowledge" / "an_toan.md").is_file()
+    assert "!knowledge/*.md" in (BACKEND_DIR / ".dockerignore").read_text(encoding="utf-8")
+    assert "[cite:an_toan:ro_gas]" in search_knowledge.invoke({"query": "rò gas"})
+
+
 def test_bundled_models_exist():
     assert get_settings().model_dir == BACKEND_DIR / "models" / "isolation_forest"
     for vi_tri in range(5):
@@ -27,7 +35,19 @@ def test_bundled_models_exist():
 
 
 def test_app_starts_without_external_services(monkeypatch, tmp_path):
+    from src.agents.nodes import detect_anomaly
+    from src.agents.tools import isolation_forest
+
     settings = get_settings()
+    monkeypatch.setattr(isolation_forest, "settings", settings)
+    # Dù có model thật trên ổ, khởi động và xem danh sách không được tự nạp.
+    monkeypatch.setattr(settings, "model_dir", BACKEND_DIR / "models" / "isolation_forest")
+    monkeypatch.setattr(detect_anomaly, "_quan_ly_model", None)
+
+    def khong_duoc_nap(*args, **kwargs):
+        raise AssertionError("Không được tự nạp model khi khởi động hoặc xem danh sách")
+
+    monkeypatch.setattr(isolation_forest.joblib, "load", khong_duoc_nap)
     monkeypatch.setattr(settings, "app_env", "test")
     monkeypatch.setattr(settings, "mqtt_enabled", False)
     monkeypatch.setattr(settings, "openai_api_key", "")
@@ -45,4 +65,9 @@ def test_app_starts_without_external_services(monkeypatch, tmp_path):
 
         from src.agents.nodes.detect_anomaly import lay_quan_ly_model
 
-        assert set(lay_quan_ly_model()._models) == {str(i) for i in range(5)}
+        assert detect_anomaly._quan_ly_model is None
+        models = client.get("/api/v1/telemetry/models")
+        assert models.status_code == 200
+        assert models.json()["che_do_hoc_may"] == "thu_cong"
+        assert models.json()["so_luong_model"] == 0
+        assert lay_quan_ly_model()._models == {}

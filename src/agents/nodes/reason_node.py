@@ -12,8 +12,10 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from src.agents.guardrails import guardrails
+from src.agents.offline import offline_reason
 from src.agents.state import AgentState
 from src.agents.tools import TOOL_REGISTRY
+from src.config import get_settings
 from src.models.schemas import AgentDecision
 from src.services.llm import get_llm
 
@@ -42,6 +44,8 @@ KHÔNG bịa tên tool ngoài danh sách. KHÔNG bịa dữ kiện không có tr
 
 async def llm_reason(state: AgentState) -> AgentDecision:
     """Default reason_fn — dùng model rẻ (classify tier) vì việc này là routing."""
+    if not get_settings().openai_api_key.strip():
+        return await offline_reason(state)
     llm = get_llm("classify").with_structured_output(AgentDecision)
     trace = "\n".join(f"- {t['tool']}({t['args']}) -> {t['output']}" for t in state.get("tool_trace", []))
     prompt = _REASON_PROMPT.format(

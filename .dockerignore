@@ -52,3 +52,4 @@ docker-compose.yml
 # Prompt (.md) PHẢI có trong image — load_prompt() đọc lúc chạy. Đặt cuối file để
 # luôn thắng các pattern loại trừ phía trên.
 !prompts/*.md
+!knowledge/*.md

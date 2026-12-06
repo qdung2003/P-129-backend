@@ -476,7 +476,7 @@ def _decision_patch(
         "updated_at": now,
     }
     audit = {"quyet_dinh": decision, "ket_qua_thuc_thi": ket_qua, "ly_do_thuc_thi": ly_do}
-    # Từ chối: lý do BQL nhập. Đồng ý: chỉ có khi hệ thống tự thực thi lúc hết hạn.
+    # Lưu lý do quyết định do BQL cung cấp; timeout không tạo quyết định đồng ý.
     if reason is not None:
         patch["ly_do_quyet_dinh"] = reason
         audit["ly_do_quyet_dinh"] = reason

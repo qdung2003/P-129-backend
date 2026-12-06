@@ -40,10 +40,49 @@ uvicorn src.main:app --reload
 
 - Health: http://localhost:8000/health
 - Swagger: http://localhost:8000/docs
-- Không có API key: agent dùng chế độ offline.
+- Không có API key: agent dùng chế độ offline, chỉ tính toán và tra cứu tài liệu cục bộ;
+  câu trả lời ghi rõ `[Offline — không gọi LLM]`, không tự chạy tool rủi ro.
+- Tra cứu đọc tài liệu Markdown trong `knowledge/`, không cần vector database.
+  `mcp_knowledge_lookup` dùng cầu nối JSON-RPC cục bộ, không kết nối server MCP ngoài.
+- Phân tích/tư vấn sự cố chỉ gọi LLM khi `INCIDENT_ANALYSIS_LLM=true` và có API key.
+  Mặc định tắt để tránh gửi dữ liệu và phát sinh phí ngoài ý muốn. `/api/v1/status`
+  cho biết chế độ `offline`/`configured` và trạng thái bật LLM sự cố; `configured`
+  chỉ nghĩa là có key, không chứng minh key/model/quota đã được kiểm tra với provider.
 - Không có Supabase key: môi trường development lưu sự cố bằng SQLite local.
 - Auth cần Supabase; đọc số đo lưu trên Supabase cần cấu hình `DB_*`.
 - MQTT mặc định tắt; bật và cấu hình broker nếu cần nhận số đo trực tiếp.
+- BQL quyết định duyệt hoặc từ chối hành động đề xuất. Hết thời gian chờ không được coi
+  là đồng ý: sự cố vẫn chờ quyết định; worker chỉ đánh dấu quá hạn/nhắc BQL hoặc nâng ưu tiên.
+
+## Học máy chỉ chạy chủ động
+
+- Khởi động backend không nạp model `.joblib`; MQTT và graph mặc định chỉ chạy rule/correlation,
+  không dự đoán bằng Isolation Forest. Luồng cảnh báo và xử lý sự cố vẫn hoạt động.
+- BQL chạy học máy cho **một yêu cầu** bằng `POST /api/v1/telemetry/mqtt` với token BQL
+  và `chay_hoc_may: true` ở cấp ngoài cùng của JSON (không đặt trong `payload`):
+
+  ```json
+  {
+    "topic": "building/1/sensors",
+    "chay_hoc_may": true,
+    "tu_dong_tao_su_co": false,
+    "payload": {
+      "timestamp": "<thời gian hiện tại theo ISO 8601, có múi giờ>",
+      "nhiet_do_C": 28.0,
+      "khoi_ppm": 2.0,
+      "gas_pct_lel": 1.0,
+      "muc_nuoc_cm": 0.2
+    }
+  }
+  ```
+
+  Lần chạy chủ động đầu tiên nạp model vào RAM. Model được giữ để dùng lại, nhưng
+  **không tự chạy** cho bản tin tiếp theo; thiếu cờ hoặc đặt `false` thì bỏ qua học máy.
+  `tu_dong_tao_su_co: false` trong ví dụ để chỉ xem kết quả, không mở sự cố.
+- `GET /api/v1/telemetry/models` chỉ xem model đã nạp, không kích hoạt nạp model.
+  `POST /api/v1/telemetry/models/reload` chủ động nạp lại vào RAM, **không** bật dự đoán tự động.
+- Huấn luyện vẫn là lệnh thủ công `python -m src.ml.train_isolation_forest`;
+  backend không tự chạy huấn luyện.
 
 ## Kiểm tra
 
@@ -53,8 +92,8 @@ Chạy từ thư mục backend:
 python -m pytest tests/ -v
 ```
 
-Smoke test kiểm tra import đúng thư mục, đọc prompt, nạp đủ 5 model và chạy lifespan/API
-không cần dịch vụ ngoài. Đây không phải toàn bộ bộ kiểm thử của dự án gốc.
+Smoke test kiểm tra import đúng thư mục, đọc prompt, có đủ 5 file model và chạy lifespan/API
+không tự nạp model, không cần dịch vụ ngoài. Đây không phải toàn bộ bộ kiểm thử của dự án gốc.
 
 ## Đưa sang repo riêng
 

@@ -48,8 +48,7 @@ from src.models.schemas import (
 
 log = logging.getLogger(__name__)
 
-# Singleton: nạp model 1 lần duy nhất khi tiến trình khởi động, không
-# nạp lại mỗi lần gọi node (xem src/main.py để biết nơi khởi tạo).
+# Singleton rỗng lúc khởi tạo; chỉ nạp model khi có yêu cầu chủ động.
 _quan_ly_model: QuanLyModel | None = None
 
 
@@ -58,6 +57,20 @@ def lay_quan_ly_model() -> QuanLyModel:
     if _quan_ly_model is None:
         _quan_ly_model = QuanLyModel()
     return _quan_ly_model
+
+
+def tinh_do_la(row: DuLieuCamBien, *, chay_hoc_may: bool = False) -> KetQuaIsolationForest:
+    """Mặc định không nạp/chạy model, kể cả khi model đã nằm trong RAM."""
+    if not chay_hoc_may:
+        return KetQuaIsolationForest(
+            co_baseline=False,
+            can_ho=row.can_ho,
+            ghi_chu="Học máy đang tắt; chỉ chạy khi chủ động yêu cầu chay_hoc_may=true.",
+        )
+    quan_ly = lay_quan_ly_model()
+    if not quan_ly._models:
+        quan_ly.nap_lai_tat_ca()
+    return quan_ly.du_doan(row, trung_binh_gan_nhat(row.can_ho))
 
 
 async def node_rule_threshold(state: SensorState) -> dict:
@@ -73,15 +86,12 @@ async def node_rule_threshold(state: SensorState) -> dict:
 
 
 async def node_isolation_forest(state: SensorState) -> dict:
-    """Node độ lạ. decision_function của sklearn là CPU-bound, đẩy vào to_thread để không
-    chặn event loop khi nhiều vị trí gửi số đo cùng lúc.
-
-    Dùng trung bình 60 giây gần nhất của rule (khớp số đo gộp theo phút lúc học); chưa đủ
-    60 giây thì dùng chính số đo này."""
+    """Bỏ qua mặc định; chỉ đẩy tác vụ học máy chủ động sang thread pool."""
     row = DuLieuCamBien(**state["sensor_row"])
-    quan_ly_model = lay_quan_ly_model()
+    if not state.get("chay_hoc_may", False):
+        return {"ket_qua_isolation_forest": tinh_do_la(row).model_dump()}
     try:
-        ket_qua = await asyncio.to_thread(quan_ly_model.du_doan, row, trung_binh_gan_nhat(row.can_ho))
+        ket_qua = await asyncio.to_thread(tinh_do_la, row, chay_hoc_may=True)
         return {"ket_qua_isolation_forest": ket_qua.model_dump()}
     except Exception as loi:
         # Độ lạ lỗi KHÔNG được làm sập Bước 2: ghi nhận "chưa có hồ sơ", mức vẫn theo rule.

@@ -21,11 +21,7 @@ async def lifespan(app: FastAPI):
     print(f"Starting {settings.app_name} in {settings.app_env} mode")
     tat_langsmith_neu_thieu_key()
 
-    # Nạp sẵn mô hình Isolation Forest từ models/isolation_forest/
-    from src.agents.nodes.detect_anomaly import lay_quan_ly_model
-
-    qm = lay_quan_ly_model()
-    print(f"[MODEL INIT] Đã nạp {len(qm._models)} mô hình baseline căn hộ: {list(qm._models.keys())}")
+    print("[MODEL INIT] Học máy ở chế độ thủ công: không nạp model khi khởi động.")
 
     # Khởi động MQTT Listener nếu bật
     from src.services.mqtt_service import lay_mqtt_listener
@@ -75,7 +71,7 @@ async def lifespan(app: FastAPI):
     stop_luu_nhan = asyncio.Event()
     luu_nhan_task = asyncio.create_task(mang_nhan.chay_worker(stop_luu_nhan), name="incident-second")
 
-    # Worker hết hạn duyệt: Khẩn cấp quá hạn → tự thực thi; Cao quá hạn → chỉ nâng ưu tiên.
+    # Worker hết hạn chỉ đánh dấu/nhắc BQL, không coi timeout là đồng ý hành động đề xuất.
     stop_het_han = asyncio.Event()
     het_han_task = asyncio.create_task(
         incident_pipeline.chay_worker_het_han(stop_het_han),
@@ -124,4 +120,15 @@ app.include_router(auth_router, prefix="/api/v1")
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "env": settings.app_env, "phien_ban_code": PHIEN_BAN_CODE}
+    from src.services.mqtt_service import lay_mqtt_listener
+
+    listener = lay_mqtt_listener()
+    return {
+        "status": "ok",
+        "env": get_settings().app_env,
+        "phien_ban_code": PHIEN_BAN_CODE,
+        "mqtt": {
+            "enabled": settings.mqtt_enabled,
+            "connected": listener.is_connected(),
+        },
+    }
