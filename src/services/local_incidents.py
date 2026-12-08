@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +64,7 @@ def _audit(db: sqlite3.Connection, incident_id: int, action: str, actor: str, pa
     )
 
 
-def create(path: str, row: dict, actor: str) -> dict:
+def create(path: str, row: dict, actor: str, audit: dict | None = None) -> dict:
     with _connect(path) as db:
         insert = db.execute(
             """insert into su_co (can_ho, trang_thai, bang_chung, phan_tich, de_xuat)
@@ -78,7 +78,7 @@ def create(path: str, row: dict, actor: str) -> dict:
             ),
         )
         incident_id = insert.lastrowid
-        _audit(db, incident_id, "tao_su_co", actor, {"trang_thai": row["trang_thai"]})
+        _audit(db, incident_id, "tao_su_co", actor, audit or {"trang_thai": row["trang_thai"]})
         return {"id": incident_id, **row}
 
 
@@ -125,13 +125,17 @@ def update_pending(path: str, incident_id: int, version: int, patch: dict) -> di
         row = _serialize(record)
         if int(row["phan_tich"].get("phien_ban") or 0) != version:
             return None
-        values = {
-            field: json.dumps(value, ensure_ascii=False) if field in _JSON_COLUMNS else value
-            for field, value in patch.items()
-        }
-        columns = ", ".join(f"{field} = ?" for field in values)
-        db.execute(f"update su_co set {columns} where id = ?", (*values.values(), incident_id))
+        _update(db, incident_id, patch)
         return {**row, **patch}
+
+
+def _update(db: sqlite3.Connection, incident_id: int, patch: dict) -> None:
+    values = {
+        field: json.dumps(value, ensure_ascii=False) if field in _JSON_COLUMNS else value
+        for field, value in patch.items()
+    }
+    columns = ", ".join(f"{field} = ?" for field in values)
+    db.execute(f"update su_co set {columns} where id = ?", (*values.values(), incident_id))
 
 
 def decide(
@@ -139,25 +143,24 @@ def decide(
     incident_id: int,
     action: str,
     actor: str,
-    build_patch: Callable[[dict | None, bool], tuple[dict, dict]],
+    build_patch: Callable[[dict | None, list[dict]], tuple[dict, dict]],
+    recent_limit: int = 20,
 ) -> dict:
+    """Ghi quyết định trong một giao dịch. build_patch nhận bản ghi hiện tại và các sự cố mới nhất
+    của cùng căn (để biết lệnh nào vừa chạy); ném lỗi thì giao dịch huỷ, không ghi gì."""
     with _connect(path) as db:
         db.execute("begin immediate")
         record = db.execute("select * from su_co where id = ?", (incident_id,)).fetchone()
         row = _serialize(record) if record is not None else None
-        recently_executed = False
+        recent_rows: list[dict] = []
         if row and action == "dong_y":
-            since = (datetime.now(UTC) - timedelta(minutes=5)).isoformat(timespec="microseconds")
-            recently_executed = (
-                db.execute(
-                    """select 1 from su_co where can_ho = ? and trang_thai = 'da_duyet'
-                   and ket_qua_thuc_thi = 'da_thuc_thi' and quyet_dinh_luc >= ? limit 1""",
-                    (row["can_ho"], since),
-                ).fetchone()
-                is not None
-            )
-        patch, audit = build_patch(row, recently_executed)
-        columns = ", ".join(f"{field} = ?" for field in patch)
-        db.execute(f"update su_co set {columns} where id = ?", (*patch.values(), incident_id))
+            recent_rows = [
+                _serialize(item)
+                for item in db.execute(
+                    "select * from su_co where can_ho = ? order by id desc limit ?", (row["can_ho"], recent_limit)
+                )
+            ]
+        patch, audit = build_patch(row, recent_rows)
+        _update(db, incident_id, patch)
         _audit(db, incident_id, action, actor, audit)
         return {**row, **patch}

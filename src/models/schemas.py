@@ -64,6 +64,9 @@ class KetQuaRule(BaseModel):
     muc_threshold_tung_cam_bien: dict[str, int] = Field(default_factory=dict)  # cột -> 0-4
     muc_speed_tung_cam_bien: dict[str, int] = Field(default_factory=dict)  # cột -> 0-4
     du_du_lieu_tung_cam_bien: dict[str, bool] = Field(default_factory=dict)
+    # Cảm biến mất đầu dò (hoặc vừa có lại, chưa đủ T3 + 4 số đo): mức giữ theo số đo cuối đã biết,
+    # tối đa noi_tiep_dot_canh_bao_toi_da_giay (rule_threshold.py).
+    cam_bien_giu_muc: list[str] = Field(default_factory=list)
 
 
 class KetQuaIsolationForest(BaseModel):

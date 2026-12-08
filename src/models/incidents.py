@@ -50,6 +50,41 @@ class Analysis(BaseModel):
 
 
 MucSuCo = Literal["cao", "khan_cap"]
+KetQuaThucThi = Literal["da_thuc_thi", "bo_qua"]
+
+
+class HanhDongDeXuat(BaseModel):
+    """Lệnh chờ BQL duyệt (tên theo action_policy.ACTIONS). ly_do None: ẩn với cư dân / sự cố cũ."""
+
+    ten_hanh_dong: str
+    ly_do: str | None = None
+
+
+class HanhDongDaXuLy(BaseModel):
+    """Lệnh đã tự chạy ở mức Khẩn cấp, hoặc kết quả từng lệnh khi BQL duyệt (mô phỏng)."""
+
+    ten_hanh_dong: str
+    ket_qua: KetQuaThucThi
+    ly_do: str | None = None
+    luc: str | None = None
+
+
+class TuVan(BaseModel):
+    """Tư vấn theo loại sự cố (services/incident_advice.py). giai_thich chỉ BQL thấy."""
+
+    nguon: Literal["template", "llm"] = "template"
+    loai_su_co: list[Literal["fire", "gas", "flood"]] = Field(default_factory=list)
+    giai_thich: str | None = None
+    # Hướng dẫn soạn sẵn theo loại sự cố, luôn gửi cư dân.
+    huong_dan_cu_dan: list[str] = Field(default_factory=list)
+    # Hướng dẫn bổ sung do LLM viết (đã qua bộ kiểm tra); cư dân chỉ thấy ở mức Khẩn cấp.
+    huong_dan_bo_sung: list[str] = Field(default_factory=list)
+
+
+class DongYRequest(BaseModel):
+    """Tên các lệnh đề xuất BQL đã xem khi bấm duyệt; khác danh sách đang lưu → 409."""
+
+    hanh_dong: list[str]
 
 
 class IncidentResponse(BaseModel):
@@ -57,7 +92,12 @@ class IncidentResponse(BaseModel):
     can_ho: str
     bang_chung: list[Evidence]
     phan_tich: Analysis
-    de_xuat: Literal["kich_chuong_mo_phong"] = "kich_chuong_mo_phong"
+    # None: sự cố tạo trước khi có tư vấn theo loại sự cố.
+    tu_van: TuVan | None = None
+    # Lệnh code đã tự chạy ở mức Khẩn cấp, không chờ BQL.
+    hanh_dong_tu_dong: list[HanhDongDaXuLy] = Field(default_factory=list)
+    # Lệnh chờ BQL duyệt cả danh sách; có thể rỗng khi mọi lệnh đã tự chạy ở mức Khẩn cấp.
+    hanh_dong_de_xuat: list[HanhDongDeXuat] = Field(default_factory=list)
     trang_thai: Literal["cho_phe_duyet", "da_duyet", "tu_choi"]
     # Mức do bộ phát hiện xác định; không đổi vì BQL chậm phản hồi.
     muc_do: MucSuCo | None = None
@@ -73,8 +113,10 @@ class DecisionResponse(BaseModel):
     can_ho: str
     quyet_dinh: Literal["approve", "reject"]
     ly_do_quyet_dinh: str | None = None
-    ket_qua_thuc_thi: Literal["da_thuc_thi", "bo_qua"] | None = None
+    # Tóm tắt: da_thuc_thi nếu có ít nhất một lệnh được thực thi.
+    ket_qua_thuc_thi: KetQuaThucThi | None = None
     ly_do_thuc_thi: str | None = None
+    ket_qua_hanh_dong: list[HanhDongDaXuLy] = Field(default_factory=list)
     bang_chung: list[Evidence] = Field(default_factory=list)
 
 
@@ -83,8 +125,9 @@ class IncidentHistoryItem(IncidentResponse):
     quyet_dinh_luc: str | None = None
     quyet_dinh_boi: str | None = None
     ly_do_quyet_dinh: str | None = None
-    ket_qua_thuc_thi: Literal["da_thuc_thi", "bo_qua"] | None = None
+    ket_qua_thuc_thi: KetQuaThucThi | None = None
     ly_do_thuc_thi: str | None = None
+    ket_qua_hanh_dong: list[HanhDongDaXuLy] = Field(default_factory=list)
 
 
 class RejectRequest(BaseModel):

@@ -1,0 +1,248 @@
+"""Tư vấn và lệnh của sự cố trong luồng tự động (incident_pipeline, incident_store).
+
+Mỗi sự cố mang các khóa sau trong cột phan_tich (không thêm cột cho bảng su_co):
+
+- tu_van: loại sự cố (chỉ từ cảm biến ở mức cao nhất, llm_advisor.incidents_of), giải thích cho
+  BQL, hướng dẫn cư dân soạn sẵn theo loại sự cố và hướng dẫn bổ sung do LLM viết.
+- hanh_dong_tu_dong: lệnh code tự chạy ở mức Khẩn cấp theo action_policy, không chờ BQL.
+- hanh_dong_de_xuat: lệnh chờ BQL duyệt cả danh sách. Cao: đề xuất soạn sẵn theo loại sự cố, LLM
+  có thể thay. Khẩn cấp: lệnh LLM đề xuất thêm ngoài các lệnh đã tự chạy.
+- ket_qua_hanh_dong: kết quả từng lệnh khi BQL duyệt.
+
+Sự cố mở ngay với tư vấn soạn sẵn; LLM chạy nền rồi cập nhật (incident_pipeline.tu_van_nen).
+BQL duyệt kèm danh sách lệnh đã xem; đề xuất đã đổi thì backend trả 409 (incident_store.decide).
+
+Lệnh chỉ là mô phỏng: "thực thi" là ghi nhận và log, không điều khiển thiết bị thật. Lệnh đã chạy
+cho cùng căn hộ trong GIAY_BO_QUA_LAP_LAI giây gần nhất (tự động hoặc được duyệt) thì bỏ qua.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from typing import Any
+
+from src.agents.tools.action_policy import ACTIONS, auto_actions, can_auto, proposable_actions
+from src.agents.tools.llm_advisor import Advice, incidents_of, template_for
+from src.models.schemas import KetQuaBuoc3, MucNguyHiem
+
+GIAY_BO_QUA_LAP_LAI = 300
+# Sự cố tạo trước khi có danh sách đề xuất: cột de_xuat = "kich_chuong_mo_phong" (chuông mô phỏng
+# của căn hộ), tương ứng lệnh kích chuông khu trong action_policy.
+HANH_DONG_SU_CO_CU = "kich_chuong_khu"
+DE_XUAT_DA_THAY_DOI = "de_xuat_da_thay_doi"
+
+MUC = {"cao": MucNguyHiem.CAO, "khan_cap": MucNguyHiem.KHAN_CAP}
+_TEN_LOAI = {"fire": "cháy", "gas": "rò gas", "flood": "ngập nước"}
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _doc_thoi_gian(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def mo_ta(ten: str) -> str:
+    action = ACTIONS.get(ten)
+    return action.desc if action else ten
+
+
+def ten_de_xuat(phan_tich: dict[str, Any]) -> list[str]:
+    return [item["ten_hanh_dong"] for item in phan_tich.get("hanh_dong_de_xuat") or []]
+
+
+# ============================================================
+# Mở sự cố / nâng mức: tư vấn soạn sẵn + lệnh tự động
+# ============================================================
+
+
+def _lenh_tu_dong(loai_su_co: list[str], muc_do: str, da_chay_gan_day: set[str], now: datetime) -> list[dict]:
+    """Lệnh `auto` của loại sự cố ở mức Khẩn cấp; mức Cao trả []. can_auto kiểm tra lại tại điểm
+    chạy (phòng vệ 2 lớp như alert_hitl)."""
+    muc = MUC[muc_do]
+    loai = ", ".join(_TEN_LOAI.get(i, i) for i in loai_su_co) or "chưa xác định"
+    ket_qua = []
+    for ten in sorted(auto_actions(loai_su_co)):
+        if not can_auto(ten, muc, loai_su_co):
+            continue
+        if ten in da_chay_gan_day:
+            ly_do, trang_thai = "Đã chạy cho căn hộ trong 5 phút gần nhất.", "bo_qua"
+        else:
+            ly_do = f"Mức Khẩn cấp, loại sự cố {loai}: action_policy cho phép tự chạy, không chờ BQL."
+            trang_thai = "da_thuc_thi"
+        ket_qua.append({"ten_hanh_dong": ten, "ket_qua": trang_thai, "ly_do": ly_do, "luc": _iso(now)})
+    return ket_qua
+
+
+def tu_van_ban_dau(
+    kq3: KetQuaBuoc3 | None,
+    muc_do: str,
+    *,
+    da_chay_gan_day: set[str],
+    now: datetime,
+    ly_do: Iterable[str] = (),
+    truoc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Các khóa tư vấn / lệnh của phan_tich khi mở sự cố, hoặc khi nâng mức (`truoc` = phan_tich cũ).
+
+    Không gọi LLM. kq3 None (sự cố BQL tự mở): chưa biết loại sự cố → hướng dẫn chung, đề xuất
+    kích chuông khu. `ly_do`: lý do rule khi không có kq3.
+    """
+    muc = MUC[muc_do]
+    loai_su_co = incidents_of(kq3) if kq3 is not None else []
+    reasons = kq3.ket_qua_buoc2.ket_qua_rule.ly_do_rule if kq3 is not None else list(ly_do)
+    adv = template_for(loai_su_co, reasons, muc)
+    de_xuat = [{"ten_hanh_dong": ten, "ly_do": ly_do_lenh} for ten, ly_do_lenh in adv.actions]
+    tu_dong = _lenh_tu_dong(loai_su_co, muc_do, da_chay_gan_day, now)
+
+    if truoc is not None:
+        # Nâng mức Cao → Khẩn cấp: giữ đề xuất BQL đã thấy nếu vẫn phải chờ duyệt ở mức mới.
+        cho_duyet = proposable_actions(loai_su_co) - auto_actions(loai_su_co)
+        de_xuat = [item for item in truoc.get("hanh_dong_de_xuat") or [] if item["ten_hanh_dong"] in cho_duyet]
+        tu_dong = [*(truoc.get("hanh_dong_tu_dong") or []), *tu_dong]
+
+    return {
+        "tu_van": {
+            "nguon": "template",
+            "muc_do": muc_do,
+            "loai_su_co": loai_su_co,
+            "giai_thich": adv.explanation,
+            "huong_dan_cu_dan": adv.guide,
+            "huong_dan_bo_sung": [],
+        },
+        "hanh_dong_tu_dong": tu_dong,
+        "hanh_dong_de_xuat": de_xuat,
+    }
+
+
+def da_tu_dong(phan_tich: dict[str, Any]) -> list[str]:
+    """Tên lệnh code đã tự xử lý (chạy hoặc bỏ qua vì vừa chạy) — để LLM không đề xuất lại."""
+    return [item["ten_hanh_dong"] for item in phan_tich.get("hanh_dong_tu_dong") or []]
+
+
+# ============================================================
+# LLM chạy nền
+# ============================================================
+
+
+def ap_dung_tu_van_llm(phan_tich: dict[str, Any], adv: Advice, muc_do: str) -> dict[str, Any] | None:
+    """phan_tich mới với tư vấn LLM; None nếu sự cố đã đổi mức kể từ lúc gọi LLM (kết quả đã cũ).
+
+    LLM không đề xuất lệnh hợp lệ nào thì giữ đề xuất hiện có (yêu cầu duyệt ở mức Cao không rỗng).
+    """
+    tu_van = phan_tich.get("tu_van")
+    hitl = phan_tich.get("hitl") or {}
+    if not isinstance(tu_van, dict) or tu_van.get("muc_do") != muc_do or hitl.get("muc_do") != muc_do:
+        return None
+    de_xuat = [{"ten_hanh_dong": ten, "ly_do": ly_do} for ten, ly_do in adv.actions]
+    return {
+        **phan_tich,
+        "tu_van": {**tu_van, "nguon": "llm", "giai_thich": adv.explanation, "huong_dan_bo_sung": adv.guide},
+        "hanh_dong_de_xuat": de_xuat or phan_tich.get("hanh_dong_de_xuat") or [],
+    }
+
+
+# ============================================================
+# BQL duyệt
+# ============================================================
+
+
+def hanh_dong_da_chay(rows: Iterable[dict[str, Any]], since: datetime) -> set[str]:
+    """Lệnh đã thực thi (tự động hoặc được duyệt) từ `since`, đọc từ bản ghi su_co thô của một căn."""
+    da_chay: set[str] = set()
+    for row in rows:
+        phan_tich = row.get("phan_tich") if isinstance(row.get("phan_tich"), dict) else {}
+        for item in [*(phan_tich.get("hanh_dong_tu_dong") or []), *(phan_tich.get("ket_qua_hanh_dong") or [])]:
+            luc = _doc_thoi_gian(item.get("luc"))
+            if item.get("ket_qua") == "da_thuc_thi" and luc is not None and luc >= since:
+                da_chay.add(item["ten_hanh_dong"])
+        if "ket_qua_hanh_dong" not in phan_tich and row.get("ket_qua_thuc_thi") == "da_thuc_thi":
+            luc = _doc_thoi_gian(row.get("quyet_dinh_luc"))
+            if luc is not None and luc >= since:
+                da_chay.add(HANH_DONG_SU_CO_CU)
+    return da_chay
+
+
+def ket_qua_duyet(
+    can_ho: str, de_xuat: list[dict[str, Any]], da_chay_gan_day: set[str], now: datetime
+) -> tuple[list[dict[str, Any]], str, str]:
+    """(kết quả từng lệnh, ket_qua_thuc_thi, ly_do_thuc_thi) khi BQL duyệt cả danh sách."""
+    ket_qua: list[dict[str, Any]] = []
+    nhom: dict[str, list[str]] = {"da_thuc_thi": [], "gan_day": [], "ngoai_bang": []}
+    for ten in dict.fromkeys(item["ten_hanh_dong"] for item in de_xuat):
+        if ten not in ACTIONS:  # phòng vệ lớp cuối, như alert_hitl.node_hitl_cho_duyet
+            ly_do, trang_thai, khoa = "Ngoài bảng chính sách hành động.", "bo_qua", "ngoai_bang"
+        elif ten in da_chay_gan_day:
+            ly_do, trang_thai, khoa = "Đã chạy cho căn hộ trong 5 phút gần nhất.", "bo_qua", "gan_day"
+        else:
+            ly_do, trang_thai, khoa = "BQL duyệt.", "da_thuc_thi", "da_thuc_thi"
+        nhom[khoa].append(mo_ta(ten))
+        ket_qua.append({"ten_hanh_dong": ten, "ket_qua": trang_thai, "ly_do": ly_do, "luc": _iso(now)})
+
+    if not ket_qua:
+        return [], "bo_qua", "Không còn lệnh chờ duyệt; các lệnh an toàn đã tự chạy ở mức Khẩn cấp."
+    cau = []
+    if nhom["da_thuc_thi"]:
+        cau.append(f"Đã thực thi (mô phỏng) cho căn hộ {can_ho}: {', '.join(nhom['da_thuc_thi'])}.")
+    if nhom["gan_day"]:
+        cau.append(f"Bỏ qua vì đã chạy cho căn hộ {can_ho} trong 5 phút gần nhất: {', '.join(nhom['gan_day'])}.")
+    if nhom["ngoai_bang"]:
+        cau.append(f"Bỏ qua lệnh ngoài bảng chính sách: {', '.join(nhom['ngoai_bang'])}.")
+    return ket_qua, "da_thuc_thi" if nhom["da_thuc_thi"] else "bo_qua", " ".join(cau)
+
+
+# ============================================================
+# Đọc bản ghi
+# ============================================================
+
+
+def de_xuat_cua(phan_tich: dict[str, Any]) -> list[dict[str, Any]]:
+    de_xuat = phan_tich.get("hanh_dong_de_xuat")
+    if isinstance(de_xuat, list):
+        return de_xuat
+    return [{"ten_hanh_dong": HANH_DONG_SU_CO_CU, "ly_do": None}]
+
+
+def ket_qua_hanh_dong_cua(row: dict[str, Any], phan_tich: dict[str, Any]) -> list[dict[str, Any]]:
+    ket_qua = phan_tich.get("ket_qua_hanh_dong")
+    if isinstance(ket_qua, list):
+        return ket_qua
+    if row.get("ket_qua_thuc_thi"):  # sự cố cũ: một kết quả chung cho chuông mô phỏng
+        return [
+            {
+                "ten_hanh_dong": HANH_DONG_SU_CO_CU,
+                "ket_qua": row["ket_qua_thuc_thi"],
+                "ly_do": row.get("ly_do_thuc_thi"),
+                "luc": row.get("quyet_dinh_luc"),
+            }
+        ]
+    return []
+
+
+def ban_cho_cu_dan(su_co: dict[str, Any]) -> dict[str, Any]:
+    """Cư dân thấy hướng dẫn soạn sẵn; hướng dẫn LLM chỉ ở mức Khẩn cấp; không thấy giải thích cho
+    BQL hay lý do đề xuất (docs/detection_architecture.md mục 4.3)."""
+    ket_qua = dict(su_co)
+    tu_van = su_co.get("tu_van")
+    if isinstance(tu_van, dict):
+        bo_sung = list(tu_van.get("huong_dan_bo_sung") or []) if su_co.get("muc_do") == "khan_cap" else []
+        ket_qua["tu_van"] = {
+            "nguon": tu_van.get("nguon", "template") if bo_sung else "template",
+            "loai_su_co": tu_van.get("loai_su_co") or [],
+            "giai_thich": None,
+            "huong_dan_cu_dan": tu_van.get("huong_dan_cu_dan") or [],
+            "huong_dan_bo_sung": bo_sung,
+        }
+    if "hanh_dong_de_xuat" in su_co:
+        ket_qua["hanh_dong_de_xuat"] = [
+            {"ten_hanh_dong": item["ten_hanh_dong"], "ly_do": None} for item in su_co.get("hanh_dong_de_xuat") or []
+        ]
+    return ket_qua

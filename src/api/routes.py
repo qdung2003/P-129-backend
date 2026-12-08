@@ -22,6 +22,7 @@ from src.config import get_settings
 from src.models.incidents import (
     CanhBaoRequest,
     DecisionResponse,
+    DongYRequest,
     IncidentHistoryItem,
     IncidentHistoryResponse,
     IncidentListResponse,
@@ -253,13 +254,16 @@ async def lich_su_su_co(
 async def dong_y_su_co(
     su_kien_id: int,
     nguoi_duyet: Annotated[str, Depends(require_bql)],
+    payload: DongYRequest,
 ) -> DecisionResponse:
-    """BQL duyệt: ghi quyết định vào Supabase và trả kết quả thực thi mô phỏng.
+    """BQL duyệt cả danh sách lệnh đề xuất; trả kết quả thực thi mô phỏng của từng lệnh.
 
     Bắt buộc token phiên BQL (Authorization: Bearer) — đây là lệnh điều khiển thiết bị.
+    payload.hanh_dong là danh sách BQL đã xem; đề xuất vừa đổi (LLM chạy nền cập nhật) → 409
+    "de_xuat_da_thay_doi", không thực thi gì.
     """
     try:
-        result = await incident_store.decide(su_kien_id, "approve", actor=nguoi_duyet)
+        result = await incident_store.decide(su_kien_id, "approve", actor=nguoi_duyet, hanh_dong=payload.hanh_dong)
     except SupabaseStoreError as exc:
         raise _store_error(exc) from exc
     return DecisionResponse(**result)

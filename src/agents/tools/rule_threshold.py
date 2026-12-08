@@ -22,6 +22,12 @@ Mức của mỗi đường = dòng cao nhất đạt được (0 nếu không d
 Số đo 1 lần/giây nên N số đo ứng với N giây. Mức cảm biến = mức cao hơn của hai đường; mức vị
 trí = mức cảm biến cao nhất.
 
+Giữ mức khi mất đầu dò: đầu dò mất (bản tin không còn số đo của nó), hoặc vừa có lại nhưng đoạn
+số đo mới chưa đủ T3 + 4 số đo của một dòng, thì dòng đó xét ở cuối đoạn liên tục trước (mức cuối
+đã biết của cảm biến), miễn đoạn đó kết thúc trong noi_tiep_dot_canh_bao_toi_da_giay trước số đo
+đang xét. Cảm biến đang giữ mức ghi trong KetQuaRule.cam_bien_giu_muc. Quá thời gian đó mà
+vẫn chưa có số đo mới đủ thì dòng chưa đạt như thường.
+
 Mỗi bảng T1, T2 có đúng 4 dòng ứng với 4 mức Thấp, Trung bình, Cao, Khẩn cấp (cận dưới tăng
 dần, T3 giảm dần; dòng Khẩn cấp T3 ít nhất 5). Bảng khớp docs/detection_architecture.md mục
 3.2-3.5. Thời gian lấy theo timestamp của số đo, không theo đồng hồ máy.
@@ -241,36 +247,73 @@ def _doan_cuoi(chuoi: ChuoiSoDo, so_luong: int) -> ChuoiSoDo | None:
     return ket_qua
 
 
+def _cac_doan(chuoi: ChuoiSoDo, t: datetime) -> list[ChuoiSoDo]:
+    """Các chuỗi để xét, mới trước cũ sau: cả chuỗi (cuối = số đo mới nhất của cảm biến), rồi chuỗi
+    cắt ở cuối từng đoạn liên tục trước đó. Chỉ lấy chuỗi có số đo cuối trong
+    noi_tiep_dot_canh_bao_toi_da_giay trước t (giữ mức khi mất đầu dò); [] nếu không còn chuỗi nào."""
+    settings = get_settings()
+    khoang, giu = settings.khoang_cach_mau_toi_da_giay, settings.noi_tiep_dot_canh_bao_toi_da_giay
+    cac_doan: list[ChuoiSoDo] = []
+    cuoi = len(chuoi)
+    while cuoi > 0 and (t - chuoi[cuoi - 1][0]).total_seconds() <= giu:
+        cac_doan.append(chuoi[:cuoi])
+        dau = cuoi - 1  # lùi về đầu đoạn liên tục chứa chuoi[cuoi - 1]
+        while dau > 0 and (chuoi[dau][0] - chuoi[dau - 1][0]).total_seconds() <= khoang:
+            dau -= 1
+        cuoi = dau
+    return cac_doan
+
+
+def _cua_so(cac_doan: list[ChuoiSoDo], so_luong: int) -> tuple[ChuoiSoDo | None, bool]:
+    """Cửa sổ `so_luong` số đo ở chuỗi mới nhất còn đủ số đo liên tiếp. bool = lấy ở đoạn trước
+    (đoạn hiện tại chưa đủ: đầu dò vừa có lại sau khi mất)."""
+    for i, chuoi in enumerate(cac_doan):
+        doan = _doan_cuoi(chuoi, so_luong)
+        if doan is not None:
+            return doan, i > 0
+    return None, False
+
+
 def _dong_t1(chuoi: ChuoiSoDo, bang: tuple[Dong, ...]) -> Dong | None:
+    """T1 + T3 trên một chuỗi (không giữ mức). Trả dòng cao nhất đạt."""
+    return _dong_t1_giu_muc([chuoi], bang)[0]
+
+
+def _dong_t2(chuoi: ChuoiSoDo, cot: str, bang: tuple[Dong, ...]) -> Dong | None:
+    """T2 + T3 trên một chuỗi (không giữ mức). Trả dòng cao nhất đạt. Script hiệu chỉnh T2 gọi hàm này."""
+    return _dong_t2_giu_muc([chuoi], cot, bang)[0]
+
+
+def _dong_t1_giu_muc(cac_doan: list[ChuoiSoDo], bang: tuple[Dong, ...]) -> tuple[Dong | None, bool]:
     """T1 + T3: T3 + 4 số đo gần nhất, bỏ 2 nhỏ nhất và 2 lớn nhất, trung bình cộng T3 số còn
-    lại >= cận dưới T1. Trả dòng cao nhất đạt."""
-    dat = None
+    lại >= cận dưới T1. Trả (dòng cao nhất đạt, dòng đó lấy ở đoạn trước)."""
+    dat, tu_doan_truoc = None, False
     for dong in bang:
-        doan = _doan_cuoi(chuoi, so_do_t1(dong.giay))
+        doan, doan_truoc = _cua_so(cac_doan, so_do_t1(dong.giay))
         if doan is None:
             continue
         con_lai = _bo_hai_dau([v for _, v in doan])
         if sum(con_lai) / len(con_lai) >= dong.nguong:
-            dat = dong
-    return dat
+            dat, tu_doan_truoc = dong, doan_truoc
+    return dat, tu_doan_truoc
 
 
-def _dong_t2(chuoi: ChuoiSoDo, cot: str, bang: tuple[Dong, ...]) -> Dong | None:
+def _dong_t2_giu_muc(cac_doan: list[ChuoiSoDo], cot: str, bang: tuple[Dong, ...]) -> tuple[Dong | None, bool]:
     """T2 + T3: lấy T3 + 4 số đo gần nhất, bỏ 2 số nhỏ nhất và 2 số lớn nhất, hiệu = trung bình cộng T3
     số còn lại trừ số đo cách T3 giây (số thô, ở T3 số đo trước số mới nhất). Hiệu >= ngưỡng
-    a × nhiễu đỉnh + b × tốc độ căn cứ thì đạt dòng. Trả dòng cao nhất đạt."""
-    dat = None
+    a × nhiễu đỉnh + b × tốc độ căn cứ thì đạt dòng. Trả (dòng cao nhất đạt, dòng đó lấy ở đoạn trước)."""
+    dat, tu_doan_truoc = None, False
     for dong, nguong in zip(bang, nguong_hieu_speed(cot), strict=True):
         n = int(dong.giay)
-        doan = _doan_cuoi(chuoi, so_do_t2(dong.giay))
+        doan, doan_truoc = _cua_so(cac_doan, so_do_t2(dong.giay))
         if doan is None:
             continue
         gia_tri = [v for _, v in doan]
         con_lai = _bo_hai_dau(gia_tri)
         hieu = sum(con_lai) / len(con_lai) - gia_tri[-(n + 1)]
         if hieu >= nguong:
-            dat = dong
-    return dat
+            dat, tu_doan_truoc = dong, doan_truoc
+    return dat, tu_doan_truoc
 
 
 def _do_doc(chuoi: ChuoiSoDo, so_luong: int) -> float | None:
@@ -291,7 +334,8 @@ def _do_doc(chuoi: ChuoiSoDo, so_luong: int) -> float | None:
 
 def _tinh(can_ho: str, t: datetime) -> KetQuaRule:
     so_do = _so_do_vi_tri(can_ho, t)
-    cua_so_hien_thi = int(get_settings().cua_so_t2_giay)
+    settings = get_settings()
+    cua_so_hien_thi = int(settings.cua_so_t2_giay)
     muc_cam_bien: dict[str, int] = {}
     muc_threshold: dict[str, int] = {}
     muc_speed: dict[str, int] = {}
@@ -299,17 +343,20 @@ def _tinh(can_ho: str, t: datetime) -> KetQuaRule:
     t2_cam_bien: dict[str, float] = {}
     ly_do: list[str] = []
     chi_tiet: dict[str, float] = {}
+    cam_bien_giu_muc: list[str] = []
     for cot in CAC_COT:
         chuoi = _chuoi(so_do, cot)
-        if chuoi and (t - chuoi[-1][0]).total_seconds() > get_settings().khoang_cach_mau_toi_da_giay:
-            chuoi = []
+        cac_doan = _cac_doan(chuoi, t)
+        # Đầu dò đang mất: số đo cuối của cảm biến đã quá khoảng liên tục (vẫn trong thời gian giữ mức).
+        mat_dau_do = bool(cac_doan) and (t - chuoi[-1][0]).total_seconds() > settings.khoang_cach_mau_toi_da_giay
         ngan_nhat = min(so_do_t1(BANG_T1[cot][-1].giay), so_do_t2(BANG_T2[cot][-1].giay))
-        du_du_lieu[cot] = _doan_cuoi(chuoi, ngan_nhat) is not None
-        toc_do = _do_doc(chuoi, cua_so_hien_thi)  # độ dốc 60 giây, chỉ để hiển thị
-        if toc_do is not None:
-            t2_cam_bien[cot] = round(toc_do, 4)
-        dong_t1 = _dong_t1(chuoi, BANG_T1[cot])
-        dong_t2 = _dong_t2(chuoi, cot, BANG_T2[cot])
+        du_du_lieu[cot] = _cua_so(cac_doan, ngan_nhat)[0] is not None
+        if cac_doan and not mat_dau_do:
+            toc_do = _do_doc(chuoi, cua_so_hien_thi)  # độ dốc 60 giây, chỉ để hiển thị
+            if toc_do is not None:
+                t2_cam_bien[cot] = round(toc_do, 4)
+        dong_t1, t1_doan_truoc = _dong_t1_giu_muc(cac_doan, BANG_T1[cot])
+        dong_t2, t2_doan_truoc = _dong_t2_giu_muc(cac_doan, cot, BANG_T2[cot])
         muc_threshold[cot] = int(dong_t1.muc) if dong_t1 else int(MucNguyHiem.AN_TOAN)
         muc_speed[cot] = int(dong_t2.muc) if dong_t2 else int(MucNguyHiem.AN_TOAN)
         muc_cam_bien[cot] = max(muc_threshold[cot], muc_speed[cot])
@@ -317,8 +364,17 @@ def _tinh(can_ho: str, t: datetime) -> KetQuaRule:
             ly_do.append(f"{cot}_t1_{dong_t1.phan_loai}")
         if dong_t2:
             ly_do.append(f"{cot}_t2_{dong_t2.phan_loai}")
+        # Mức có được đường nào xác nhận bằng số đo hiện tại (không phải đoạn trước) không.
+        so_do_moi_xac_nhan = any(
+            dong is not None and int(dong.muc) == muc_cam_bien[cot] and not doan_truoc
+            for dong, doan_truoc in ((dong_t1, t1_doan_truoc), (dong_t2, t2_doan_truoc))
+        )
+        if mat_dau_do or (muc_cam_bien[cot] >= THAP and not so_do_moi_xac_nhan):
+            cam_bien_giu_muc.append(cot)
+            if muc_cam_bien[cot] >= THAP:
+                ly_do.append(f"{cot}_giu_muc_mat_dau_do")
         if muc_cam_bien[cot] >= THAP:
-            chi_tiet[cot] = chuoi[-1][1]  # số đo mới nhất
+            chi_tiet[cot] = chuoi[-1][1]  # số đo mới nhất của cảm biến
 
     return KetQuaRule(
         muc_rule=MucNguyHiem(max(muc_cam_bien.values())),
@@ -329,6 +385,7 @@ def _tinh(can_ho: str, t: datetime) -> KetQuaRule:
         muc_threshold_tung_cam_bien=muc_threshold,
         muc_speed_tung_cam_bien=muc_speed,
         du_du_lieu_tung_cam_bien=du_du_lieu,
+        cam_bien_giu_muc=cam_bien_giu_muc,
     )
 
 

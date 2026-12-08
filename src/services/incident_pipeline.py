@@ -6,9 +6,13 @@
 - Gộp theo đợt cảnh báo: mỗi căn một sự cố cho tới khi số đo về bình thường. Sự cố đang
   chờ được nâng mức Cao → Khẩn cấp khi bằng chứng mới nặng hơn; nếu sự cố của đợt đã
   được quyết định mà mức mới cao hơn thì mở sự cố mới.
+- Tư vấn và lệnh (incident_advice.py): loại sự cố lấy từ cảm biến ở mức cao nhất. Mở sự cố ngay
+  với hướng dẫn và đề xuất soạn sẵn; ở mức Khẩn cấp (kể cả khi nâng mức) tự chạy lệnh `auto` của
+  action_policy trước. LLM tư vấn (llm_advisor) chạy nền rồi cập nhật giải thích, hướng dẫn bổ
+  sung và đề xuất.
 - Hết hạn duyệt không được coi là đồng ý: Khẩn cấp chỉ đánh dấu quá hạn và nhắc BQL;
   Cao nâng ưu tiên lên Khẩn cấp, nhắc BQL rồi đánh dấu nếu quá hạn lần nữa.
-  Hành động đề xuất luôn chờ BQL quyết định duyệt hoặc từ chối.
+  Lệnh đề xuất (ngoài lệnh đã tự chạy ở Khẩn cấp) luôn chờ BQL quyết định duyệt hoặc từ chối.
 - Phân tích LLM chạy nền, chỉ BQL thấy; cư dân nhận bản tóm tắt local.
 
 Trạng thái đợt cảnh báo giữ trong bộ nhớ nên chỉ đúng với một process (giống khoá phiên
@@ -29,11 +33,15 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from pydantic import ValidationError
+
 from src.agents.evidence_analysis import phan_tich_bang_chung, phan_tich_bang_chung_llm
+from src.agents.tools.llm_advisor import TIMEOUT_EMERGENCY, TIMEOUT_HIGH, llm_advice
 from src.agents.tools.window_buffer import lay_window_buffer
 from src.config import get_settings
 from src.models.incidents import CanhBaoRequest
-from src.services import incident_store
+from src.models.schemas import KetQuaBuoc3
+from src.services import incident_advice, incident_store
 from src.services.incident_store import TRANG_THAI_CHO_DUYET, SupabaseStoreError
 from src.services.sensor_detection import BoPhatHienCamBien
 
@@ -108,10 +116,12 @@ def tao_phan_tich(
     hitl: dict[str, Any],
     ly_do_phat_hien: str | None = None,
     do_la: str | None = None,
+    tu_van: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Phân tích local + dữ liệu luồng duyệt, lưu chung trong cột phan_tich.
 
     do_la: câu độ lạ so với chính vị trí (docs/detection_architecture.md mục 4.4), chỉ BQL thấy.
+    tu_van: các khóa tư vấn / lệnh từ incident_advice.tu_van_ban_dau.
     """
     co_ban = phan_tich_bang_chung({"can_ho": can_ho, "bang_chung": bang_chung})["phan_tich"]
     return {
@@ -122,6 +132,7 @@ def tao_phan_tich(
         "do_la": do_la,
         "phien_ban": 1,
         "hitl": hitl,
+        **(tu_van or {}),
     }
 
 
@@ -238,9 +249,35 @@ async def _dot_hien_tai(can_ho: str, thoi_gian: datetime) -> tuple[int, str] | N
     return None
 
 
+def _kq3(ket_qua: dict[str, Any]) -> KetQuaBuoc3 | None:
+    """Kết quả Bước 3 của sensor_graph đi kèm kết quả phát hiện; None nếu thiếu / sai dạng."""
+    raw = ket_qua.get("ket_qua_agent")
+    if not raw:
+        return None
+    try:
+        return KetQuaBuoc3.model_validate(raw)
+    except ValidationError:
+        logger.warning("Kết quả phát hiện thiếu ket_qua_agent hợp lệ: tư vấn theo loại sự cố chưa xác định")
+        return None
+
+
+def _log_lenh_tu_dong(su_co: dict[str, Any], luc: datetime) -> None:
+    """Lệnh mô phỏng 'thực thi' bằng việc ghi vào sự cố; log sau khi đã ghi được."""
+    for item in su_co.get("hanh_dong_tu_dong") or []:
+        if item.get("luc") == _iso(luc):
+            logger.warning(
+                "[KHẨN CẤP] Tự động %s '%s' cho căn %s (sự cố %s), không chờ BQL",
+                "thực thi" if item["ket_qua"] == "da_thuc_thi" else "bỏ qua (vừa chạy)",
+                item["ten_hanh_dong"],
+                su_co["can_ho"],
+                su_co["su_kien_id"],
+            )
+
+
 async def _mo_hoac_gop_su_co(can_ho: str, ket_qua: dict[str, Any], thoi_gian: datetime) -> dict[str, Any]:
     ket_qua = {**ket_qua, "bang_chung": _bang_chung_lien_tuc(ket_qua["bang_chung"])}
     muc_moi = ket_qua["muc_do"]
+    kq3 = _kq3(ket_qua)
     async with _khoa(can_ho):
         dot = await _dot_hien_tai(can_ho, thoi_gian)
 
@@ -250,14 +287,18 @@ async def _mo_hoac_gop_su_co(can_ho: str, ket_qua: dict[str, Any], thoi_gian: da
             if _HANG_MUC[muc_moi] <= _HANG_MUC[muc_dot]:
                 return {"su_kien_id": su_kien_id, "tao_moi": False, "nang_muc": False}
 
+            now = datetime.now(UTC)
+            gan_day = await incident_store.hanh_dong_gan_day(can_ho)
             ket_qua_cap_nhat, su_co = await _cap_nhat_co_thu_lai(
-                su_kien_id, lambda current: _nang_muc_phat_hien(current, ket_qua)
+                su_kien_id, lambda current: _nang_muc_phat_hien(current, ket_qua, kq3, gan_day, now)
             )
             if ket_qua_cap_nhat in ("da_cap_nhat", "khong_doi", "xung_dot"):
                 if ket_qua_cap_nhat != "xung_dot":
                     _dot_canh_bao[can_ho] = (su_kien_id, muc_moi, thoi_gian)
                 if ket_qua_cap_nhat == "da_cap_nhat":
+                    _log_lenh_tu_dong(su_co, now)
                     _len_lich_phan_tich(su_kien_id)
+                    _len_lich_tu_van(su_kien_id, kq3, muc_moi, incident_advice.da_tu_dong(su_co["phan_tich"]))
                 return {
                     "su_kien_id": su_kien_id,
                     "tao_moi": False,
@@ -266,16 +307,23 @@ async def _mo_hoac_gop_su_co(can_ho: str, ket_qua: dict[str, Any], thoi_gian: da
                 }
             # khong_con_cho: sự cố của đợt đã được quyết định mà mức mới cao hơn → mở sự cố mới.
 
+        now = datetime.now(UTC)
+        tu_van = incident_advice.tu_van_ban_dau(
+            kq3, muc_moi, da_chay_gan_day=await incident_store.hanh_dong_gan_day(can_ho), now=now
+        )
         phan_tich = tao_phan_tich(
             can_ho,
             ket_qua["bang_chung"],
-            hitl=tao_hitl(muc_moi, datetime.now(UTC)),
+            hitl=tao_hitl(muc_moi, now),
             ly_do_phat_hien=ket_qua.get("ly_do"),
             do_la=ket_qua.get("do_la"),
+            tu_van=tu_van,
         )
         created = await incident_store.create_from_evidence(can_ho, ket_qua["bang_chung"], phan_tich)
         _dot_canh_bao[can_ho] = (created["su_kien_id"], muc_moi, thoi_gian)
+        _log_lenh_tu_dong(created, now)
         _len_lich_phan_tich(created["su_kien_id"])
+        _len_lich_tu_van(created["su_kien_id"], kq3, muc_moi, incident_advice.da_tu_dong(phan_tich))
         logger.info(
             "Mở sự cố %s cho %s, mức %s, %s mẫu bằng chứng",
             created["su_kien_id"],
@@ -291,12 +339,18 @@ async def _mo_hoac_gop_su_co(can_ho: str, ket_qua: dict[str, Any], thoi_gian: da
         }
 
 
-def _nang_muc_phat_hien(su_co: dict[str, Any], ket_qua: dict[str, Any]) -> ThayDoi:
-    """Cao → Khẩn cấp do bằng chứng mới; thay bằng chứng bằng cửa sổ hiện tại."""
+def _nang_muc_phat_hien(
+    su_co: dict[str, Any],
+    ket_qua: dict[str, Any],
+    kq3: KetQuaBuoc3 | None,
+    da_chay_gan_day: set[str],
+    now: datetime,
+) -> ThayDoi:
+    """Cao → Khẩn cấp do bằng chứng mới; thay bằng chứng bằng cửa sổ hiện tại, tự chạy lệnh `auto`
+    của mức Khẩn cấp và chỉ giữ đề xuất còn phải chờ duyệt (incident_advice.tu_van_ban_dau)."""
     hitl = dict(su_co["phan_tich"].get("hitl") or {})
     if hitl.get("muc_do") == "khan_cap":
         return None
-    now = datetime.now(UTC)
     wait = int(hitl.get("thoi_gian_cho_giay") or get_settings().incident_wait_seconds)
     # Đã ở ưu tiên Khẩn cấp do quá hạn và còn thời hạn → giữ thời hạn đang chạy.
     giu_han = hitl.get("muc_uu_tien") == "khan_cap" and hitl.get("han_duyet_luc")
@@ -316,12 +370,17 @@ def _nang_muc_phat_hien(su_co: dict[str, Any], ket_qua: dict[str, Any]) -> ThayD
         hitl=hitl,
         ly_do_phat_hien=ket_qua.get("ly_do"),
         do_la=ket_qua.get("do_la"),
+        tu_van=incident_advice.tu_van_ban_dau(
+            kq3, "khan_cap", da_chay_gan_day=da_chay_gan_day, now=now, truoc=su_co["phan_tich"]
+        ),
     )
     return phan_tich, ket_qua["bang_chung"]
 
 
 async def tao_su_co_thu_cong(canh_bao: CanhBaoRequest, actor: str) -> dict[str, Any]:
-    """POST /su_co: BQL tự mở sự cố mức Cao (không tự thực thi, không phân tích LLM)."""
+    """POST /su_co: BQL tự mở sự cố mức Cao (không tự thực thi, không tư vấn LLM).
+
+    Chưa biết loại sự cố: hướng dẫn chung, đề xuất kích chuông khu chờ duyệt."""
     evidence = {
         "can_ho": canh_bao.can_ho,
         "thoi_gian": canh_bao.thoi_gian,
@@ -332,8 +391,13 @@ async def tao_su_co_thu_cong(canh_bao: CanhBaoRequest, actor: str) -> dict[str, 
         "trang_thai": canh_bao.trang_thai,
         "ly_do": canh_bao.ly_do,
     }
+    now = datetime.now(UTC)
     phan_tich = tao_phan_tich(
-        canh_bao.can_ho, [evidence], hitl=tao_hitl("cao", datetime.now(UTC)), ly_do_phat_hien=canh_bao.ly_do
+        canh_bao.can_ho,
+        [evidence],
+        hitl=tao_hitl("cao", now),
+        ly_do_phat_hien=canh_bao.ly_do,
+        tu_van=incident_advice.tu_van_ban_dau(None, "cao", da_chay_gan_day=set(), now=now, ly_do=[canh_bao.ly_do]),
     )
     phan_tich["nhan_dinh"] = phan_tich["nhan_dinh_co_ban"] = canh_bao.ly_do
     return await incident_store.create_from_evidence(canh_bao.can_ho, [evidence], phan_tich, actor=actor)
@@ -482,13 +546,54 @@ async def phan_tich_nen(su_kien_id: int) -> bool:
         return False
 
 
+def _len_lich_tu_van(su_kien_id: int, kq3: KetQuaBuoc3 | None, muc_do: str, da_tu_dong: list[str]) -> None:
+    """LLM tư vấn chạy nền; chỉ khi có OPENAI_API_KEY (không phụ thuộc INCIDENT_ANALYSIS_LLM)."""
+    if kq3 is None or not get_settings().openai_api_key:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(tu_van_nen(su_kien_id, kq3, muc_do, da_tu_dong))
+    _tac_vu_nen.add(task)
+    task.add_done_callback(_tac_vu_nen.discard)
+
+
+async def tu_van_nen(su_kien_id: int, kq3: KetQuaBuoc3, muc_do: str, da_tu_dong: list[str]) -> bool:
+    """Ghi tư vấn LLM (giải thích, hướng dẫn bổ sung, đề xuất) nếu sự cố còn chờ và chưa đổi mức.
+
+    Thời gian chờ LLM giữ như Bước 4: 8 giây ở mức Cao, 5 giây ở mức Khẩn cấp. LLM tắt / lỗi /
+    sai định dạng thì giữ tư vấn soạn sẵn. Đề xuất đổi sau khi BQL đã mở hộp duyệt thì lần duyệt đó
+    bị từ chối với 409 (incident_store.decide).
+    """
+    try:
+        muc = incident_advice.MUC[muc_do]
+        timeout = TIMEOUT_HIGH if muc_do == "cao" else TIMEOUT_EMERGENCY
+        adv = await llm_advice(kq3, muc, timeout, da_tu_dong=da_tu_dong)
+        if adv is None:
+            return False
+
+        def ap_dung(current: dict[str, Any]) -> ThayDoi:
+            phan_tich = incident_advice.ap_dung_tu_van_llm(current["phan_tich"], adv, muc_do)
+            return None if phan_tich is None else (phan_tich, None)
+
+        trang_thai, _ = await _cap_nhat_co_thu_lai(su_kien_id, ap_dung)
+        return trang_thai == "da_cap_nhat"
+    except Exception:
+        logger.exception("Không hoàn tất tư vấn nền sự cố %s", su_kien_id)
+        return False
+
+
 def an_phan_tich_llm(su_co: dict[str, Any]) -> dict[str, Any]:
     """Bản cho cư dân: nội dung LLM và độ lạ chỉ dành cho BQL (docs/detection_architecture.md
-    mục 4.3, 4.4)."""
-    phan_tich = {k: v for k, v in (su_co.get("phan_tich") or {}).items() if k != "do_la"}
+    mục 4.3, 4.4). Hướng dẫn LLM viết cho cư dân chỉ hiện ở mức Khẩn cấp."""
+    # tu_van / hanh_dong_de_xuat lưu trong phan_tich còn chứa chữ LLM viết; bản cho cư dân lấy ở
+    # các trường cùng tên ngoài phan_tich, đã lọc bằng ban_cho_cu_dan.
+    an = {"do_la", "tu_van", "hanh_dong_de_xuat"}
+    phan_tich = {k: v for k, v in (su_co.get("phan_tich") or {}).items() if k not in an}
     if phan_tich.get("nguon") == "llm":
         phan_tich.update(
             nguon="local",
             nhan_dinh=phan_tich.get("nhan_dinh_co_ban") or "Cảnh báo từ bộ phát hiện.",
         )
-    return {**su_co, "phan_tich": phan_tich}
+    return incident_advice.ban_cho_cu_dan({**su_co, "phan_tich": phan_tich})

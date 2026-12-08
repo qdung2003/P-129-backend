@@ -10,10 +10,12 @@ Chức năng chính:
    Mã vị trí = sensor.apartment_id trên Supabase: "0" = hành lang chung (lobby),
    "1".."4" = căn hộ (apartment.apartment_id).
 3. Chuẩn hóa tên trường (hỗ trợ cả tiếng Anh lẫn tiếng Việt).
-4. Phát hiện mất kết nối cảm biến (đầu dò None, heartbeat timeout, cờ offline). Đầu dò None:
-   các đầu dò còn lại hợp lệ vẫn được lưu và đưa vào phát hiện (không thay None bằng 0).
+4. Phát hiện mất kết nối cảm biến (đầu dò None, heartbeat timeout, cờ offline).
 5. Kiểm tra tính hợp lý vật lý (phát hiện hỏng hóc phần cứng/chập mạch) và thời điểm bản tin
    (quá cũ, hoặc sớm hơn đồng hồ backend quá LECH_TUONG_LAI_TOI_DA_GIAY do lệch đồng hồ thiết bị).
+   Đầu dò mất hoặc ngoài giới hạn vật lý chỉ bỏ riêng đầu dò đó (= None, không thay bằng 0): các đầu
+   dò còn lại hợp lệ vẫn được lưu và đưa vào phát hiện. Không còn đầu dò hợp lệ nào, giá trị không
+   phải số hoặc thời điểm sai → bỏ cả bản tin.
 6. Đóng gói thành `DuLieuCamBien` chuẩn cho Pipeline Bước 2.
 """
 
@@ -54,7 +56,7 @@ class KetQuaTiepNhanMQTT(BaseModel):
     sensor_row: dict[str, Any] | None = None
     du_lieu_cam_bien: DuLieuCamBien | None = None
     # Số đo để lưu sensor_data_second (timestamp, can_ho, 4 cột cảm biến). Thành công: = sensor_row.
-    # Thiếu đầu dò nhưng phần còn lại hợp lệ: cột thiếu = None, vẫn lưu và đưa vào phát hiện.
+    # Đầu dò mất / ngoài giới hạn vật lý: cột đó = None, phần còn lại vẫn lưu và đưa vào phát hiện.
     so_do_luu: dict[str, Any] | None = None
     chi_tiet_loi: dict[str, Any] = Field(default_factory=dict)
 
@@ -114,43 +116,6 @@ def _gioi_han_vat_ly() -> dict[str, tuple[float, float]]:
         "gas_pct_lel": settings.gioi_han_gas,
         "muc_nuoc_cm": settings.gioi_han_muc_nuoc,
     }
-
-
-def _so_do_mot_phan(
-    data: dict[str, Any],
-    can_ho: str,
-    cot_mat: list[str],
-    now_dt: datetime | None,
-    max_delay_seconds: float,
-) -> dict[str, Any] | None:
-    """Bản tin thiếu một số đầu dò: số đo để lưu và phát hiện, cột thiếu = None.
-
-    Không lưu (None) khi không còn đầu dò nào, hoặc phần còn lại không qua đúng các bước kiểm
-    tra của bản tin đầy đủ: không phải số, ngoài giới hạn vật lý, bản tin quá cũ.
-    """
-    if len(cot_mat) == len(CAC_COT_CAM_BIEN):
-        return None
-    gioi_han = _gioi_han_vat_ly()
-    so_do: dict[str, Any] = {"can_ho": can_ho}
-    for cot in CAC_COT_CAM_BIEN:
-        if cot in cot_mat:
-            so_do[cot] = None
-            continue
-        try:
-            val = float(data[cot])
-        except (ValueError, TypeError):
-            return None
-        gt_min, gt_max = gioi_han[cot]
-        if not gt_min <= val <= gt_max:
-            return None
-        so_do[cot] = val
-    if not data.get("timestamp"):
-        so_do["timestamp"] = datetime.now(UTC).isoformat()
-    elif _kiem_tra_thoi_diem(str(data["timestamp"]), now_dt, max_delay_seconds)[0] is None:
-        so_do["timestamp"] = str(data["timestamp"])
-    else:
-        return None
-    return so_do
 
 
 def _trich_xuat_can_ho_tu_topic(topic: str) -> str | None:
@@ -297,29 +262,16 @@ def tiep_nhan_tin_nhan_mqtt(
 
     can_ho = str(data["can_ho"])
 
-    # 6. Kiểm tra mất kết nối đầu dò (Các giá trị cảm biến bị None/null)
-    cac_dau_do_mat_ket_noi = []
-    for cot in CAC_COT_CAM_BIEN:
-        if cot not in data or data[cot] is None:
-            cac_dau_do_mat_ket_noi.append(cot)
+    # Lỗi một đầu dò (mất, hoặc ngoài giới hạn vật lý) chỉ bỏ riêng đầu dò đó (= None, không thay
+    # bằng 0): không được chặn xét nguy hiểm từ các đầu dò còn lại hợp lệ.
 
-    if cac_dau_do_mat_ket_noi:
-        # Lỗi một đầu dò không được chặn xét nguy hiểm từ các đầu dò còn lại hợp lệ.
-        so_do = _so_do_mot_phan(data, can_ho, cac_dau_do_mat_ket_noi, now_dt, max_delay_seconds)
-        obj = DuLieuCamBien(**so_do) if so_do is not None else None
-        return KetQuaTiepNhanMQTT(
-            thanh_cong=obj is not None,
-            trang_thai=TrangThaiKetNoi.MAT_KET_NOI,
-            can_ho=can_ho,
-            thong_bao=f"Phát hiện mất kết nối đầu dò cảm biến: {', '.join(cac_dau_do_mat_ket_noi)}",
-            sensor_row=so_do,
-            du_lieu_cam_bien=obj,
-            so_do_luu=so_do,
-            chi_tiet_loi={"dau_do_loi": cac_dau_do_mat_ket_noi, "can_ho": can_ho},
-        )
+    # 6. Đầu dò mất kết nối: giá trị None/null hoặc thiếu trường
+    dau_do_mat = [cot for cot in CAC_COT_CAM_BIEN if data.get(cot) is None]
 
-    # 7. Kiểm tra kiểu số của cảm biến
+    # 7. Kiểu số: giá trị không phải số là lỗi định dạng của cả bản tin (firmware/payload) → bỏ cả bản tin
     for cot in CAC_COT_CAM_BIEN:
+        if cot in dau_do_mat:
+            continue
         try:
             data[cot] = float(data[cot])
         except (ValueError, TypeError):
@@ -331,20 +283,36 @@ def tiep_nhan_tin_nhan_mqtt(
                 chi_tiet_loi={"cot": cot, "gia_tri": data[cot]},
             )
 
-    # 8. Kiểm tra giới hạn vật lý hợp lý (Phát hiện chập mạch, đứt dây)
-    cac_cot_ngoai_le = {}
-    for cot, (gt_min, gt_max) in _gioi_han_vat_ly().items():
-        val = data[cot]
-        if not (gt_min <= val <= gt_max):
-            cac_cot_ngoai_le[cot] = {"gia_tri": val, "gioi_han": (gt_min, gt_max)}
+    # 8. Giới hạn vật lý (chập mạch, đứt dây): bỏ riêng đầu dò đó, như đầu dò mất
+    ngoai_le = {
+        cot: {"gia_tri": data[cot], "gioi_han": (gt_min, gt_max)}
+        for cot, (gt_min, gt_max) in _gioi_han_vat_ly().items()
+        if cot not in dau_do_mat and not gt_min <= data[cot] <= gt_max
+    }
+    dau_do_loi = [cot for cot in CAC_COT_CAM_BIEN if cot in dau_do_mat or cot in ngoai_le]
+    thong_bao_loi: list[str] = []
+    if dau_do_mat:
+        thong_bao_loi.append(f"Phát hiện mất kết nối đầu dò cảm biến: {', '.join(dau_do_mat)}")
+    if ngoai_le:
+        thong_bao_loi.append(
+            f"Giá trị cảm biến vượt giới hạn vật lý, nghi lỗi phần cứng / chập cảm biến: {', '.join(ngoai_le)}"
+        )
+    if ngoai_le:
+        trang_thai = TrangThaiKetNoi.NGOAI_LE_PHAN_CUNG
+    elif dau_do_mat:
+        trang_thai = TrangThaiKetNoi.MAT_KET_NOI
+    else:
+        trang_thai = TrangThaiKetNoi.BINH_THUONG
+    # dau_do_loi: mọi đầu dò bị bỏ; thêm chi tiết giá trị/giới hạn của từng đầu dò ngoài giới hạn.
+    chi_tiet_loi = {"dau_do_loi": dau_do_loi, "can_ho": can_ho, **ngoai_le} if dau_do_loi else {}
 
-    if cac_cot_ngoai_le:
+    if len(dau_do_loi) == len(CAC_COT_CAM_BIEN):
         return KetQuaTiepNhanMQTT(
             thanh_cong=False,
-            trang_thai=TrangThaiKetNoi.NGOAI_LE_PHAN_CUNG,
+            trang_thai=trang_thai,
             can_ho=can_ho,
-            thong_bao="Giá trị cảm biến vượt giới hạn vật lý, nghi lỗi phần cứng / chập cảm biến",
-            chi_tiet_loi=cac_cot_ngoai_le,
+            thong_bao="; ".join(thong_bao_loi),
+            chi_tiet_loi=chi_tiet_loi,
         )
 
     # 9. Kiểm tra timestamp & Heartbeat Timeout
@@ -372,24 +340,22 @@ def tiep_nhan_tin_nhan_mqtt(
                 },
             )
 
-    # 10. Tạo DuLieuCamBien chuẩn hóa
+    # 10. Tạo DuLieuCamBien chuẩn hóa; đầu dò lỗi = None
     try:
         obj = DuLieuCamBien(
             timestamp=str(data["timestamp"]),
             can_ho=can_ho,
-            nhiet_do_C=float(data["nhiet_do_C"]),
-            khoi_ppm=float(data["khoi_ppm"]),
-            gas_pct_lel=float(data["gas_pct_lel"]),
-            muc_nuoc_cm=float(data["muc_nuoc_cm"]),
+            **{cot: None if cot in dau_do_loi else data[cot] for cot in CAC_COT_CAM_BIEN},
         )
         return KetQuaTiepNhanMQTT(
             thanh_cong=True,
-            trang_thai=TrangThaiKetNoi.BINH_THUONG,
-            thong_bao="Tiếp nhận và chuẩn hóa dữ liệu MQTT thành công",
+            trang_thai=trang_thai,
+            thong_bao="; ".join(thong_bao_loi) or "Tiếp nhận và chuẩn hóa dữ liệu MQTT thành công",
             can_ho=can_ho,
             sensor_row=obj.model_dump(),
             du_lieu_cam_bien=obj,
             so_do_luu=obj.model_dump(),
+            chi_tiet_loi=chi_tiet_loi,
         )
     except Exception as e:
         return KetQuaTiepNhanMQTT(

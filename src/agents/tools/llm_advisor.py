@@ -90,16 +90,14 @@ class _LLMOut(BaseModel):
 # Loại sự cố của 1 kết quả Bước 3
 # ----------------------------------------------------------------------
 def incidents_of(kq3: KetQuaBuoc3) -> list[str]:
-    """Loại sự cố suy từ: tổ hợp tương quan, khoá chi_tiet_vuot_nguong (cảm biến từ
-    mức Thấp trở lên) và chuỗi ly_do_rule. [] nếu không nhận ra."""
-    rule = kq3.ket_qua_buoc2.ket_qua_rule
-    return detect_incidents(
-        [
-            *kq3.ket_qua_tuong_quan.to_hop_nguy_hiem_phat_hien,
-            *rule.chi_tiet_vuot_nguong,
-            *rule.ly_do_rule,
-        ]
-    )
+    """Loại sự cố suy từ các cảm biến đạt mức cao nhất của vị trí. Cảm biến ở mức thấp hơn không
+    quyết định loại sự cố: gas Khẩn cấp kèm nước Thấp chỉ là sự cố gas, không tự đóng van nước.
+    [] nếu không cảm biến nào từ mức Thấp trở lên."""
+    muc_tung_cam_bien = kq3.ket_qua_buoc2.ket_qua_rule.muc_tung_cam_bien
+    cao_nhat = max(muc_tung_cam_bien.values(), default=int(MucNguyHiem.AN_TOAN))
+    if cao_nhat < MucNguyHiem.THAP:
+        return []
+    return detect_incidents([cot for cot, muc in muc_tung_cam_bien.items() if muc == cao_nhat])
 
 
 def _catalog(level: MucNguyHiem, incidents: list[str]) -> frozenset[str]:
@@ -151,9 +149,13 @@ def default_actions(incidents: Iterable[str]) -> list[str]:
 
 def template_advice(kq3: KetQuaBuoc3, level: MucNguyHiem) -> Advice:
     """Tư vấn cố định, đồng bộ, KHÔNG BAO GIỜ lỗi."""
-    incidents = incidents_of(kq3)
-    reasons = ", ".join(kq3.ket_qua_buoc2.ket_qua_rule.ly_do_rule) or "không có"
-    explanation = f"Mức {level.name}. Lý do rule: {reasons}."
+    return template_for(incidents_of(kq3), kq3.ket_qua_buoc2.ket_qua_rule.ly_do_rule, level)
+
+
+def template_for(incidents: Iterable[str], reasons: Iterable[str], level: MucNguyHiem) -> Advice:
+    """Như template_advice nhưng nhận sẵn loại sự cố và lý do rule (vd sự cố BQL tự mở)."""
+    incidents = list(incidents)
+    explanation = f"Mức {level.name}. Lý do rule: {', '.join(reasons) or 'không có'}."
 
     guide: list[str] = []
     for inc in incidents:

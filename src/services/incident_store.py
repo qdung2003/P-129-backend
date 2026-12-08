@@ -6,7 +6,9 @@ cho telemetry. RLS bật trên các bảng su_co/su_co_audit và không mở pol
 
 Dữ liệu luồng duyệt (mức phát hiện, mức ưu tiên, thời hạn duyệt) nằm trong
 phan_tich["hitl"] và phan_tich["phien_ban"] dùng cho cập nhật có kiểm tra phiên bản
-— không cần thêm cột cho bảng su_co.
+— không cần thêm cột cho bảng su_co. Tư vấn, lệnh tự động, đề xuất và kết quả từng lệnh cũng
+nằm trong phan_tich (incident_advice.py); cột de_xuat chỉ còn chép tên các lệnh đề xuất để đọc
+bằng SQL, sự cố cũ trong cột này là "kich_chuong_mo_phong".
 """
 
 from __future__ import annotations
@@ -22,6 +24,14 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from src.config import get_settings
 from src.services import local_incidents, sensor_data_second, so_do_gan_nhat
+from src.services.incident_advice import (
+    DE_XUAT_DA_THAY_DOI,
+    GIAY_BO_QUA_LAP_LAI,
+    de_xuat_cua,
+    hanh_dong_da_chay,
+    ket_qua_duyet,
+    ket_qua_hanh_dong_cua,
+)
 
 logger = logging.getLogger("ai20k.incident_store")
 
@@ -166,7 +176,9 @@ def _row_to_incident(row: dict[str, Any]) -> dict[str, Any]:
         "can_ho": row["can_ho"],
         "bang_chung": row.get("bang_chung") or [],
         "phan_tich": analysis,
-        "de_xuat": row.get("de_xuat") or "kich_chuong_mo_phong",
+        "tu_van": analysis.get("tu_van") if isinstance(analysis.get("tu_van"), dict) else None,
+        "hanh_dong_tu_dong": analysis.get("hanh_dong_tu_dong") or [],
+        "hanh_dong_de_xuat": de_xuat_cua(analysis),
         "trang_thai": row["trang_thai"],
         "muc_do": hitl.get("muc_do"),
         "muc_uu_tien": hitl.get("muc_uu_tien"),
@@ -174,6 +186,11 @@ def _row_to_incident(row: dict[str, Any]) -> dict[str, Any]:
         "qua_han_duyet": bool(hitl.get("qua_han_duyet")),
         "thong_bao_bql": hitl.get("thong_bao_bql"),
     }
+
+
+def _phan_tich_tho(row: dict[str, Any]) -> dict[str, Any]:
+    stored = row.get("phan_tich")
+    return stored if isinstance(stored, dict) else {}
 
 
 def _row_to_decision(row: dict[str, Any]) -> dict[str, Any]:
@@ -184,6 +201,7 @@ def _row_to_decision(row: dict[str, Any]) -> dict[str, Any]:
         "ly_do_quyet_dinh": row.get("ly_do_quyet_dinh"),
         "ket_qua_thuc_thi": row.get("ket_qua_thuc_thi"),
         "ly_do_thuc_thi": row.get("ly_do_thuc_thi"),
+        "ket_qua_hanh_dong": ket_qua_hanh_dong_cua(row, _phan_tich_tho(row)),
         "bang_chung": row.get("bang_chung") or [],
     }
 
@@ -197,7 +215,13 @@ def _row_to_history(row: dict[str, Any]) -> dict[str, Any]:
         "ly_do_quyet_dinh": row.get("ly_do_quyet_dinh"),
         "ket_qua_thuc_thi": row.get("ket_qua_thuc_thi"),
         "ly_do_thuc_thi": row.get("ly_do_thuc_thi"),
+        "ket_qua_hanh_dong": ket_qua_hanh_dong_cua(row, _phan_tich_tho(row)),
     }
+
+
+def _cot_de_xuat(phan_tich: dict[str, Any]) -> str:
+    """Giá trị cột de_xuat: tên các lệnh đề xuất, cách nhau bởi dấu phẩy (chỉ để đọc bằng SQL)."""
+    return ",".join(item["ten_hanh_dong"] for item in phan_tich.get("hanh_dong_de_xuat") or [])
 
 
 async def _audit(su_co_id: int, hanh_dong: str, actor: str, du_lieu: dict[str, Any]) -> None:
@@ -226,17 +250,21 @@ async def create_from_evidence(
         "trang_thai": TRANG_THAI_CHO_DUYET,
         "bang_chung": bang_chung,
         "phan_tich": phan_tich,
-        "de_xuat": "kich_chuong_mo_phong",
+        "de_xuat": _cot_de_xuat(phan_tich),
     }
+    # Lệnh tự chạy ở mức Khẩn cấp ghi luôn vào audit lúc tạo (bảng audit chỉ nhận 3 loại hành động).
+    audit = {"trang_thai": TRANG_THAI_CHO_DUYET}
+    if phan_tich.get("hanh_dong_tu_dong"):
+        audit["hanh_dong_tu_dong"] = phan_tich["hanh_dong_tu_dong"]
     if path := _local_path():
-        return _row_to_incident(await _local_call(local_incidents.create, path, row, actor))
+        return _row_to_incident(await _local_call(local_incidents.create, path, row, actor, audit))
 
     data = await _request("POST", "su_co", json=row, prefer="return=representation")
     if not data:
         raise SupabaseStoreError(502, "Supabase không trả bản ghi sự cố vừa tạo.")
 
     saved = data[0]
-    await _audit(int(saved["id"]), "tao_su_co", actor, {"trang_thai": TRANG_THAI_CHO_DUYET})
+    await _audit(int(saved["id"]), "tao_su_co", actor, audit)
     return _row_to_incident(saved)
 
 
@@ -287,6 +315,8 @@ async def update_pending(
     patch: dict[str, Any] = {"phan_tich": {**phan_tich, "phien_ban": phien_ban + 1}, "updated_at": now}
     if bang_chung is not None:
         patch["bang_chung"] = bang_chung
+    if "hanh_dong_de_xuat" in phan_tich:
+        patch["de_xuat"] = _cot_de_xuat(phan_tich)
 
     if path := _local_path():
         row = await _local_call(local_incidents.update_pending, path, su_kien_id, phien_ban, patch)
@@ -382,63 +412,89 @@ async def latest_telemetry(
         raise SupabaseStoreError(502, "Không đọc được số đo từ sensor_data_second trên Supabase.") from exc
 
 
-async def _da_bat_chuong_gan_day(can_ho: str) -> bool:
-    since = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+_SO_SU_CO_GAN_DAY = 20  # đủ phủ 5 phút gần nhất của một căn
+
+
+async def _su_co_gan_day(can_ho: str) -> list[dict[str, Any]]:
+    """Bản ghi su_co thô mới nhất của một căn, để biết lệnh nào vừa chạy (incident_advice)."""
+    if path := _local_path():
+        return await _local_call(local_incidents.list_incidents, path, apartment=can_ho, limit=_SO_SU_CO_GAN_DAY)
     data = await _request(
         "GET",
         "su_co",
         params={
-            "select": "id",
+            "select": "id,phan_tich,ket_qua_thuc_thi,quyet_dinh_luc",
             "can_ho": f"eq.{can_ho}",
-            "trang_thai": f"eq.{TRANG_THAI_DA_DUYET}",
-            "ket_qua_thuc_thi": "eq.da_thuc_thi",
-            "quyet_dinh_luc": f"gte.{since}",
-            "limit": "1",
+            "order": "id.desc",
+            "limit": str(_SO_SU_CO_GAN_DAY),
         },
     )
-    return bool(data)
+    return data or []
 
 
-async def decide(su_kien_id: int, decision: str, actor: str = "bql", *, reason: str | None = None) -> dict[str, Any]:
+async def hanh_dong_gan_day(can_ho: str) -> set[str]:
+    """Lệnh đã thực thi cho căn trong GIAY_BO_QUA_LAP_LAI giây gần nhất (tự động hoặc được duyệt).
+
+    Kho lỗi thì trả tập rỗng: thà chạy lại một lệnh an toàn còn hơn bỏ sót.
+    """
+    since = datetime.now(UTC) - timedelta(seconds=GIAY_BO_QUA_LAP_LAI)
+    try:
+        return hanh_dong_da_chay(await _su_co_gan_day(can_ho), since)
+    except SupabaseStoreError as exc:
+        logger.warning("Không đọc được lệnh vừa chạy của %s: %s", can_ho, exc.detail)
+        return set()
+
+
+async def decide(
+    su_kien_id: int,
+    decision: str,
+    actor: str = "bql",
+    *,
+    reason: str | None = None,
+    hanh_dong: list[str] | None = None,
+) -> dict[str, Any]:
+    """Ghi quyết định của BQL. Duyệt là duyệt cả danh sách đề xuất.
+
+    hanh_dong: tên các lệnh BQL đã xem khi bấm duyệt. Khác danh sách đang lưu (vd LLM vừa cập
+    nhật đề xuất) → 409 DE_XUAT_DA_THAY_DOI, không thực thi gì. None: duyệt danh sách hiện tại
+    (chỉ dùng nội bộ / test; API luôn gửi danh sách).
+    """
     if decision not in ("approve", "reject"):
         raise SupabaseStoreError(422, "Quyết định phải là 'approve' hoặc 'reject'.")
 
     action = "dong_y" if decision == "approve" else "tu_choi"
     if path := _local_path():
 
-        def build_patch(row: dict | None, recently_executed: bool) -> tuple[dict, dict]:
+        def build_patch(row: dict | None, recent_rows: list[dict]) -> tuple[dict, dict]:
             current = _require_pending(row)
-            return _decision_patch(current["can_ho"], decision, actor, reason, recently_executed)
+            return _decision_patch(current, decision, actor, reason, hanh_dong, recent_rows)
 
-        saved = await _local_call(local_incidents.decide, path, su_kien_id, action, actor, build_patch)
+        saved = await _local_call(
+            local_incidents.decide, path, su_kien_id, action, actor, build_patch, _SO_SU_CO_GAN_DAY
+        )
         return _row_to_decision(saved)
 
-    rows = await _request(
-        "GET",
-        "su_co",
-        params={"select": "*", "id": f"eq.{su_kien_id}", "limit": "1"},
-    )
-    current = _require_pending(rows[0] if rows else None)
-    recently_executed = False
-    if decision == "approve":
-        try:
-            recently_executed = await _da_bat_chuong_gan_day(current["can_ho"])
-        except SupabaseStoreError as exc:
-            # Không chặn duyệt chỉ vì bước kiểm tra phụ lỗi.
-            logger.warning("Không kiểm tra được trạng thái chuông %s: %s", current["can_ho"], exc.detail)
-    patch, audit = _decision_patch(current["can_ho"], decision, actor, reason, recently_executed)
-    updated = await _request(
-        "PATCH",
-        "su_co",
-        params={"id": f"eq.{su_kien_id}", "trang_thai": f"eq.{TRANG_THAI_CHO_DUYET}"},
-        json=patch,
-        prefer="return=representation",
-    )
-    if not updated:
-        raise SupabaseStoreError(409, "Sự cố đã được người khác xử lý.")
-
-    await _audit(su_kien_id, action, actor, audit)
-    return _row_to_decision(updated[0])
+    # Đọc → dựng patch → ghi có kiểm tra phiên bản: đề xuất đổi giữa lúc đọc và lúc ghi thì đọc lại.
+    for _ in range(3):
+        rows = await _request("GET", "su_co", params={"select": "*", "id": f"eq.{su_kien_id}", "limit": "1"})
+        current = _require_pending(rows[0] if rows else None)
+        recent_rows: list[dict] = []
+        if decision == "approve":
+            try:
+                recent_rows = await _su_co_gan_day(current["can_ho"])
+            except SupabaseStoreError as exc:
+                # Không chặn duyệt chỉ vì bước kiểm tra phụ lỗi.
+                logger.warning("Không kiểm tra được lệnh vừa chạy của %s: %s", current["can_ho"], exc.detail)
+        patch, audit = _decision_patch(current, decision, actor, reason, hanh_dong, recent_rows)
+        phien_ban = int(_phan_tich_tho(current).get("phien_ban") or 0)
+        params = {"id": f"eq.{su_kien_id}", "trang_thai": f"eq.{TRANG_THAI_CHO_DUYET}"}
+        if "phan_tich" in patch:
+            params["phan_tich->>phien_ban"] = f"eq.{phien_ban}" if phien_ban else "is.null"
+        updated = await _request("PATCH", "su_co", params=params, json=patch, prefer="return=representation")
+        if updated:
+            await _audit(su_kien_id, action, actor, audit)
+            return _row_to_decision(updated[0])
+    raise SupabaseStoreError(409, "Sự cố đang được cập nhật liên tục. Tải lại rồi thử lại.")
 
 
 def _require_pending(row: dict | None) -> dict:
@@ -450,32 +506,45 @@ def _require_pending(row: dict | None) -> dict:
 
 
 def _decision_patch(
-    apartment: str, decision: str, actor: str, reason: str | None, recently_executed: bool
+    row: dict[str, Any],
+    decision: str,
+    actor: str,
+    reason: str | None,
+    hanh_dong: list[str] | None,
+    recent_rows: list[dict[str, Any]],
 ) -> tuple[dict, dict]:
-    if decision == "approve":
-        if recently_executed:
-            ket_qua = "bo_qua"
-            ly_do = f"Chuông mô phỏng của {apartment} đã bật gần đây."
-        else:
-            ket_qua = "da_thuc_thi"
-            ly_do = f"Đã bật chuông mô phỏng của {apartment}."
-        trang_thai = TRANG_THAI_DA_DUYET
-    else:
-        ket_qua = None
-        ly_do = None
-        trang_thai = TRANG_THAI_TU_CHOI
-
-    now = datetime.now(UTC).isoformat(timespec="microseconds")
-    patch = {
-        "trang_thai": trang_thai,
+    now_dt = datetime.now(UTC)
+    now = now_dt.isoformat(timespec="microseconds")
+    patch: dict[str, Any] = {
         "quyet_dinh": decision,
         "quyet_dinh_luc": now,
         "quyet_dinh_boi": actor,
-        "ket_qua_thuc_thi": ket_qua,
-        "ly_do_thuc_thi": ly_do,
         "updated_at": now,
     }
-    audit = {"quyet_dinh": decision, "ket_qua_thuc_thi": ket_qua, "ly_do_thuc_thi": ly_do}
+    audit: dict[str, Any] = {"quyet_dinh": decision}
+
+    if decision == "approve":
+        phan_tich = _phan_tich_tho(row)
+        de_xuat = de_xuat_cua(phan_tich)
+        if hanh_dong is not None and set(hanh_dong) != {item["ten_hanh_dong"] for item in de_xuat}:
+            raise SupabaseStoreError(409, DE_XUAT_DA_THAY_DOI)
+        gan_day = hanh_dong_da_chay(recent_rows, now_dt - timedelta(seconds=GIAY_BO_QUA_LAP_LAI))
+        tung_lenh, ket_qua, ly_do = ket_qua_duyet(row["can_ho"], de_xuat, gan_day, now_dt)
+        patch.update(
+            trang_thai=TRANG_THAI_DA_DUYET,
+            ket_qua_thuc_thi=ket_qua,
+            ly_do_thuc_thi=ly_do,
+            phan_tich={
+                **phan_tich,
+                "ket_qua_hanh_dong": tung_lenh,
+                "phien_ban": int(phan_tich.get("phien_ban") or 0) + 1,
+            },
+        )
+        audit.update(hanh_dong=[item["ten_hanh_dong"] for item in de_xuat], ket_qua_hanh_dong=tung_lenh)
+    else:
+        patch.update(trang_thai=TRANG_THAI_TU_CHOI, ket_qua_thuc_thi=None, ly_do_thuc_thi=None)
+
+    audit.update(ket_qua_thuc_thi=patch["ket_qua_thuc_thi"], ly_do_thuc_thi=patch["ly_do_thuc_thi"])
     # Lưu lý do quyết định do BQL cung cấp; timeout không tạo quyết định đồng ý.
     if reason is not None:
         patch["ly_do_quyet_dinh"] = reason
