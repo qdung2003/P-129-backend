@@ -11,8 +11,9 @@ Chức năng chính:
    "1".."4" = căn hộ (apartment.apartment_id).
 3. Chuẩn hóa tên trường (hỗ trợ cả tiếng Anh lẫn tiếng Việt).
 4. Phát hiện mất kết nối cảm biến (đầu dò None, heartbeat timeout, cờ offline). Đầu dò None:
-   không đưa bản tin vào phát hiện, nhưng các đầu dò còn lại vẫn được lưu (so_do_luu).
-5. Kiểm tra tính hợp lý vật lý (phát hiện hỏng hóc phần cứng/chập mạch).
+   các đầu dò còn lại hợp lệ vẫn được lưu và đưa vào phát hiện (không thay None bằng 0).
+5. Kiểm tra tính hợp lý vật lý (phát hiện hỏng hóc phần cứng/chập mạch) và thời điểm bản tin
+   (quá cũ, hoặc sớm hơn đồng hồ backend quá LECH_TUONG_LAI_TOI_DA_GIAY do lệch đồng hồ thiết bị).
 6. Đóng gói thành `DuLieuCamBien` chuẩn cho Pipeline Bước 2.
 """
 
@@ -53,7 +54,7 @@ class KetQuaTiepNhanMQTT(BaseModel):
     sensor_row: dict[str, Any] | None = None
     du_lieu_cam_bien: DuLieuCamBien | None = None
     # Số đo để lưu sensor_data_second (timestamp, can_ho, 4 cột cảm biến). Thành công: = sensor_row.
-    # Thiếu đầu dò nhưng phần còn lại hợp lệ: cột thiếu = None, vẫn lưu dù không đưa vào phát hiện.
+    # Thiếu đầu dò nhưng phần còn lại hợp lệ: cột thiếu = None, vẫn lưu và đưa vào phát hiện.
     so_do_luu: dict[str, Any] | None = None
     chi_tiet_loi: dict[str, Any] = Field(default_factory=dict)
 
@@ -99,6 +100,12 @@ def _chuan_hoa_ten_truong(data: dict[str, Any]) -> dict[str, Any]:
 
 CAC_COT_CAM_BIEN = ("nhiet_do_C", "khoi_ppm", "gas_pct_lel", "muc_nuoc_cm")
 
+# Bản tin được phép sớm hơn đồng hồ backend tối đa bấy nhiêu giây (lệch đồng hồ thiết bị). Bản tin
+# tương lai lọt qua sẽ thành "số đo mới nhất" của vị trí: mọi bản tin đúng giờ sau đó bị coi là
+# mẫu cũ (luồng sự cố bỏ qua, nhãn không ghi) cho tới khi đồng hồ đuổi kịp. Đặt bằng
+# khoang_cach_mau_toi_da_giay mặc định nên tệ nhất chỉ chặn đúng một khoảng mà T1/T2/T3 vẫn chịu được.
+LECH_TUONG_LAI_TOI_DA_GIAY = 5.0
+
 
 def _gioi_han_vat_ly() -> dict[str, tuple[float, float]]:
     return {
@@ -116,7 +123,7 @@ def _so_do_mot_phan(
     now_dt: datetime | None,
     max_delay_seconds: float,
 ) -> dict[str, Any] | None:
-    """Bản tin thiếu một số đầu dò: số đo để vẫn lưu sensor_data_second, cột thiếu = None.
+    """Bản tin thiếu một số đầu dò: số đo để lưu và phát hiện, cột thiếu = None.
 
     Không lưu (None) khi không còn đầu dò nào, hoặc phần còn lại không qua đúng các bước kiểm
     tra của bản tin đầy đủ: không phải số, ngoài giới hạn vật lý, bản tin quá cũ.
@@ -139,7 +146,7 @@ def _so_do_mot_phan(
         so_do[cot] = val
     if not data.get("timestamp"):
         so_do["timestamp"] = datetime.now(UTC).isoformat()
-    elif _kiem_tra_timestamp_timeout(str(data["timestamp"]), now_dt, max_delay_seconds)[0]:
+    elif _kiem_tra_thoi_diem(str(data["timestamp"]), now_dt, max_delay_seconds)[0] is None:
         so_do["timestamp"] = str(data["timestamp"])
     else:
         return None
@@ -168,19 +175,21 @@ def _trich_xuat_can_ho_tu_topic(topic: str) -> str | None:
     return None
 
 
-def _kiem_tra_timestamp_timeout(
+def _kiem_tra_thoi_diem(
     ts_str: str,
     now_dt: datetime | None = None,
     max_delay_seconds: float = 300.0,
-) -> tuple[bool, str]:
-    """Kiểm tra timestamp bản tin có quá cũ (heartbeat timeout) không.
+) -> tuple[TrangThaiKetNoi | None, str]:
+    """Kiểm tra thời điểm bản tin. Trả (None, "") nếu hợp lệ, ngược lại (trạng thái lỗi, thông báo):
 
-    Không parse được thì trả False: các bước sau (rule T1/T2/T3, lưu sensor_data_second) đều
-    cần thời điểm hợp lệ, để lọt qua sẽ ném lỗi giữa luồng xử lý.
+    - sai định dạng ISO 8601 → LOI_DU_LIEU: các bước sau (rule T1/T2/T3, lưu sensor_data_second)
+      đều cần thời điểm hợp lệ, để lọt qua sẽ ném lỗi giữa luồng xử lý;
+    - quá cũ (heartbeat timeout) → MAT_KET_NOI;
+    - sớm hơn đồng hồ backend quá LECH_TUONG_LAI_TOI_DA_GIAY → LOI_DU_LIEU (lệch đồng hồ thiết bị).
     """
     dt_msg = _doc_thoi_diem(ts_str)
     if dt_msg is None:
-        return False, f"Thời điểm bản tin sai định dạng ISO 8601: {ts_str[:40]!r}"
+        return TrangThaiKetNoi.LOI_DU_LIEU, f"Thời điểm bản tin sai định dạng ISO 8601: {ts_str[:40]!r}"
 
     if now_dt is None:
         now_dt = datetime.now(UTC)
@@ -189,8 +198,16 @@ def _kiem_tra_timestamp_timeout(
 
     chenh_lech = (now_dt - dt_msg).total_seconds()
     if chenh_lech > max_delay_seconds:
-        return False, f"Bản tin bị trễ {chenh_lech:.1f}s (> {max_delay_seconds}s) - nghi mất kết nối"
-    return True, ""
+        return (
+            TrangThaiKetNoi.MAT_KET_NOI,
+            f"Bản tin bị trễ {chenh_lech:.1f}s (> {max_delay_seconds}s) - nghi mất kết nối",
+        )
+    if -chenh_lech > LECH_TUONG_LAI_TOI_DA_GIAY:
+        return TrangThaiKetNoi.LOI_DU_LIEU, (
+            f"Thời điểm bản tin sớm hơn đồng hồ backend {-chenh_lech:.1f}s "
+            f"(> {LECH_TUONG_LAI_TOI_DA_GIAY}s) - nghi lệch đồng hồ thiết bị"
+        )
+    return None, ""
 
 
 def _doc_thoi_diem(ts_str: str) -> datetime | None:
@@ -287,13 +304,17 @@ def tiep_nhan_tin_nhan_mqtt(
             cac_dau_do_mat_ket_noi.append(cot)
 
     if cac_dau_do_mat_ket_noi:
-        # Không đưa vào phát hiện, nhưng các đầu dò còn lại vẫn được lưu (cột hỏng = NULL).
+        # Lỗi một đầu dò không được chặn xét nguy hiểm từ các đầu dò còn lại hợp lệ.
+        so_do = _so_do_mot_phan(data, can_ho, cac_dau_do_mat_ket_noi, now_dt, max_delay_seconds)
+        obj = DuLieuCamBien(**so_do) if so_do is not None else None
         return KetQuaTiepNhanMQTT(
-            thanh_cong=False,
+            thanh_cong=obj is not None,
             trang_thai=TrangThaiKetNoi.MAT_KET_NOI,
             can_ho=can_ho,
             thong_bao=f"Phát hiện mất kết nối đầu dò cảm biến: {', '.join(cac_dau_do_mat_ket_noi)}",
-            so_do_luu=_so_do_mot_phan(data, can_ho, cac_dau_do_mat_ket_noi, now_dt, max_delay_seconds),
+            sensor_row=so_do,
+            du_lieu_cam_bien=obj,
+            so_do_luu=so_do,
             chi_tiet_loi={"dau_do_loi": cac_dau_do_mat_ket_noi, "can_ho": can_ho},
         )
 
@@ -338,14 +359,17 @@ def tiep_nhan_tin_nhan_mqtt(
             chi_tiet_loi={"timestamp": str(data["timestamp"])[:40]},
         )
     else:
-        hop_le, msg = _kiem_tra_timestamp_timeout(str(data["timestamp"]), now_dt, max_delay_seconds)
-        if not hop_le:
+        loi, msg = _kiem_tra_thoi_diem(str(data["timestamp"]), now_dt, max_delay_seconds)
+        if loi is not None:
             return KetQuaTiepNhanMQTT(
                 thanh_cong=False,
-                trang_thai=TrangThaiKetNoi.MAT_KET_NOI,
+                trang_thai=loi,
                 can_ho=can_ho,
                 thong_bao=msg,
-                chi_tiet_loi={"timestamp": data["timestamp"], "timeout": True},
+                chi_tiet_loi={
+                    "timestamp": data["timestamp"],
+                    ("timeout" if loi == TrangThaiKetNoi.MAT_KET_NOI else "lech_dong_ho"): True,
+                },
             )
 
     # 10. Tạo DuLieuCamBien chuẩn hóa

@@ -45,10 +45,10 @@ class DuLieuCamBien(BaseModel):
 
     timestamp: str
     can_ho: str
-    nhiet_do_C: float
-    khoi_ppm: float
-    gas_pct_lel: float
-    muc_nuoc_cm: float
+    nhiet_do_C: float | None = None
+    khoi_ppm: float | None = None
+    gas_pct_lel: float | None = None
+    muc_nuoc_cm: float | None = None
 
 
 class KetQuaRule(BaseModel):

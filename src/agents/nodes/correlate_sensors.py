@@ -4,10 +4,10 @@ src/agents/nodes/correlate_sensors.py
 Node Bước 3 của sensor_graph: ghi số đo vào cửa sổ gần nhất (window_buffer) để làm bằng
 chứng cho sự cố, rồi giữ nguyên mức của Bước 2.
 
-Phần tương quan đa cảm biến đã chuyển vào bảng T1/T2/T3 ở Bước 2
-(src/agents/tools/rule_threshold.py): tốc độ tăng là T2 (độ dốc 60 giây), và "từ 2 cảm
-biến khác nhau đạt Thấp trở lên trong 60 giây thì lên Cao". Nhờ vậy đường MQTT (chỉ chạy
-Bước 2) và đường HTTP (chạy cả graph) cho cùng một mức.
+Mức chỉ do bảng T1/T2/T3 ở Bước 2 (src/agents/tools/rule_threshold.py): mức vị trí là mức
+cảm biến cao nhất, tốc độ tăng là đường T2 + T3. Luật "2 cảm biến Thấp trong 60 giây lên Cao"
+đã bỏ ngày 04/12/2026 (docs/detection_architecture.md). Node này không đổi mức, nên đường MQTT
+(chỉ chạy Bước 2) và đường HTTP (chạy cả graph) cho cùng một mức.
 """
 
 from __future__ import annotations

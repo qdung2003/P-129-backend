@@ -36,6 +36,7 @@ from src.models.schemas import (
 from src.services import so_do_gan_nhat
 from src.services.mqtt_ingest import (
     KetQuaTiepNhanMQTT,
+    TrangThaiKetNoi,
     tiep_nhan_tin_nhan_mqtt,
 )
 from src.services.sensor_data_second import lay_bo_dem, tach_mang
@@ -163,11 +164,18 @@ def xu_ly_dong_cam_bien_realtime(
     # 5. Phân tích chi tiết từng cảm biến đơn lẻ
     chi_tiet = phan_tich_chi_tiet_don_cam_bien(row, ket_qua_rule, ket_qua_if)
 
-    co_bat_thuong = ket_qua_buoc2.muc_cuoi != MucNguyHiem.AN_TOAN
+    co_nguy_hiem = ket_qua_buoc2.muc_cuoi != MucNguyHiem.AN_TOAN
+    # Bản tin thiếu đầu dò vẫn được xét bằng các đầu dò còn lại, nhưng mất đầu dò vẫn là bất thường
+    # thiết bị: phải cảnh báo kể cả khi các đầu dò còn lại an toàn (đầu dò chết giữa đám cháy không
+    # được hiện là AN_TOAN mà không ai biết).
+    co_bat_thuong = co_nguy_hiem or res_tiep_nhan.trang_thai != TrangThaiKetNoi.BINH_THUONG
     muc_nguy_hiem_str = ket_qua_buoc2.muc_cuoi.name
 
     ket_qua_tong_hop = {
         "thanh_cong": True,
+        "trang_thai_ket_noi": res_tiep_nhan.trang_thai.value,
+        "thong_bao": res_tiep_nhan.thong_bao,
+        "chi_tiet_loi": res_tiep_nhan.chi_tiet_loi,
         "can_ho": row.can_ho,
         "thoi_gian": row.timestamp,
         "co_bat_thuong": co_bat_thuong,
@@ -182,8 +190,9 @@ def xu_ly_dong_cam_bien_realtime(
         "du_lieu_goc": row.model_dump(),
     }
 
-    # Nếu phát hiện bất thường và có callback (vd: tạo sự cố cho BQL duyệt HITL)
-    if co_bat_thuong and su_co_callback:
+    # Nếu rule thấy nguy hiểm và có callback (vd: tạo sự cố cho BQL duyệt HITL). Chỉ mất đầu dò
+    # thì không gọi, như bản tin lỗi kết nối trước đây.
+    if co_nguy_hiem and su_co_callback:
         try:
             su_co_callback(ket_qua_tong_hop)
         except Exception as e:

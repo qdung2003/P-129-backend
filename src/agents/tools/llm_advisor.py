@@ -141,9 +141,7 @@ _GUIDE_GENERIC = [
 # Hành động đề xuất mặc định khi LLM không dùng được: 1 hành động đặc trưng cho từng
 # loại sự cố, đều nằm trong relevant của loại đó.
 _DEFAULT_ACTION = {FIRE: "kich_chuong_khu", GAS: "dong_van_gas_khu", FLOOD: "dong_van_nuoc_khu"}
-_DEFAULT_HIGH_REASON = (
-    "Mức Cao theo bảng T1/T2/T3 (một cảm biến ở dòng Cao, hoặc >= 2 cảm biến bất thường trong 60 giây)"
-)
+_DEFAULT_HIGH_REASON = "Mức Cao theo bảng T1/T2/T3 (ít nhất một cảm biến đạt dòng Cao theo giá trị hoặc tốc độ tăng)"
 
 
 def default_actions(incidents: Iterable[str]) -> list[str]:

@@ -12,7 +12,7 @@
 - Phân tích LLM chạy nền, chỉ BQL thấy; cư dân nhận bản tóm tắt local.
 
 Trạng thái đợt cảnh báo giữ trong bộ nhớ nên chỉ đúng với một process (giống khoá phiên
-chat ở routes.py). Đợt kết thúc khi số đo về bình thường hoặc số đo của căn ngắt quá
+chat ở routes.py). Đợt kết thúc khi số đo (đủ 4 đầu dò) về bình thường hoặc số đo của căn ngắt quá
 noi_tiep_dot_canh_bao_toi_da_giay; cảnh báo sau đó mở sự cố mới, không gắn vào sự cố cũ còn
 chờ duyệt. Vừa khởi động (chưa biết gì về căn) thì tra sự cố đang chờ trong kho và chỉ nối tiếp
 khi bằng chứng cuối của nó cách số đo mới không quá khoảng đó; thời hạn duyệt nằm trong kho nên
@@ -43,6 +43,7 @@ THONG_BAO_CHO_BQL = (
     "BQL quyết định duyệt hoặc từ chối hành động đề xuất. Hết thời gian chờ không được coi là đồng ý."
 )
 _HANG_MUC = {"cao": 1, "khan_cap": 2}
+_COT_SO_DO = ("nhiet_do", "khoi", "gas", "nuoc")
 _SO_LAN_THU_CAP_NHAT = 3
 
 _bo_phat_hien = BoPhatHienCamBien()
@@ -178,8 +179,11 @@ async def xu_ly_so_do(sensor_row: dict[str, Any]) -> dict[str, Any]:
     # sensor_graph chạy asyncio.run riêng → đặt trong thread, không chặn event loop.
     ket_qua = await asyncio.to_thread(_danh_gia, row)
     trang_thai = ket_qua["trang_thai"]
-    if trang_thai == "binh_thuong":
+    thieu_dau_do = any(row[cot] is None for cot in _COT_SO_DO)
+    if trang_thai == "binh_thuong" and not thieu_dau_do:
         _dot_canh_bao[can_ho] = None  # về bình thường: hết đợt
+    # Thiếu đầu dò mà phần còn lại bình thường: chưa biết cảm biến đã mất về bình thường chưa, nên
+    # không kết thúc đợt (cũng không kéo dài); đợt tự hết sau noi_tiep_dot_canh_bao_toi_da_giay.
     elif trang_thai == "theo_doi" and (dot := _dot_canh_bao.get(can_ho)) is not None:
         # Thấp / Trung bình giữa đợt: đợt còn tiếp diễn, trừ khi số đo đã ngắt quá lâu.
         _dot_canh_bao[can_ho] = (dot[0], dot[1], thoi_gian) if _con_trong_dot(dot[2], thoi_gian) else None

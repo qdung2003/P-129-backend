@@ -37,7 +37,7 @@ import logging
 
 from src.agents.sensor_state import SensorState
 from src.agents.tools.isolation_forest import QuanLyModel
-from src.agents.tools.rule_threshold import kiem_tra_rule, trung_binh_gan_nhat
+from src.agents.tools.rule_threshold import BANG_T1, kiem_tra_rule, trung_binh_gan_nhat
 from src.models.schemas import (
     DuLieuCamBien,
     KetQuaBuoc2,
@@ -66,6 +66,12 @@ def tinh_do_la(row: DuLieuCamBien, *, chay_hoc_may: bool = False) -> KetQuaIsola
             co_baseline=False,
             can_ho=row.can_ho,
             ghi_chu="Học máy đang tắt; chỉ chạy khi chủ động yêu cầu chay_hoc_may=true.",
+        )
+    if any(getattr(row, cot) is None for cot in BANG_T1):
+        return KetQuaIsolationForest(
+            co_baseline=False,
+            can_ho=row.can_ho,
+            ghi_chu="Bỏ qua học máy vì thiếu dữ liệu đầu dò; mức nguy hiểm vẫn do rule T1/T2/T3 quyết định.",
         )
     quan_ly = lay_quan_ly_model()
     if not quan_ly._models:
