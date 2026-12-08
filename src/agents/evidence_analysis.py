@@ -24,8 +24,29 @@ def _lay_mau(state):
     ]
 
 
+_CAM_BIEN = (("nhiet_do", "nhiệt", "°C"), ("khoi", "khói", "ppm"), ("gas", "gas", "%LEL"), ("nuoc", "nước", "cm"))
+
+
+def _so(value: float) -> str:
+    return f"{round(value, 2):g}"
+
+
+def _mo_ta_cam_bien(samples: list[dict], key: str, name: str, unit: str) -> str:
+    """Một cảm biến trên cả cửa sổ: "gas 1 → 8.5 %LEL (cao nhất 8.7)"; không đổi thì một giá trị."""
+    values = [sample[key] for sample in samples if sample[key] is not None]
+    if not values:
+        return f"{name} thiếu dữ liệu"
+    first, last, peak = values[0], values[-1], max(values)
+    if len(values) < len(samples):
+        name = f"{name} (thiếu {len(samples) - len(values)} số đo)"
+    if first == last == peak:
+        return f"{name} {_so(last)} {unit}"
+    text = f"{name} {_so(first)} → {_so(last)} {unit}"
+    return text if peak == last else f"{text} (cao nhất {_so(peak)})"
+
+
 def phan_tich_bang_chung(state):
-    """Tóm tắt local từ số đo, không gọi LLM."""
+    """Tóm tắt local từ số đo, không gọi LLM: mỗi cảm biến giá trị đầu → cuối của cửa sổ bằng chứng."""
     samples = _lay_mau(state)
     result = {
         "nguon": "local",
@@ -36,25 +57,11 @@ def phan_tich_bang_chung(state):
         result["nhan_dinh"] = "Chưa có số đo khớp căn hộ của sự cố."
         return {"phan_tich": result}
 
-    descriptions = []
-    for sample in samples:
-        timestamp = sample["thoi_gian"] or "chưa có thời điểm"
-        heat = sample["nhiet_do"]
-        smoke = sample["khoi"]
-        heat_text = "thiếu dữ liệu" if heat is None else f"{heat:g} °C"
-        smoke_text = "thiếu dữ liệu" if smoke is None else f"{smoke:g} ppm"
-        gas = sample["gas"]
-        water = sample["nuoc"]
-        gas_text = "thiếu dữ liệu" if gas is None else f"{gas:g} %LEL"
-        water_text = "thiếu dữ liệu" if water is None else f"{water:g} cm"
-
-        descriptions.append(
-            f"Tại {timestamp}: nhiệt {heat_text}, khói {smoke_text}, gas {gas_text}, nước {water_text}."
-        )
-
-    result["nhan_dinh"] = " ".join(descriptions)
+    parts = [_mo_ta_cam_bien(samples, key, name, unit) for key, name, unit in _CAM_BIEN]
+    so_mau = f"{len(samples)} số đo" if len(samples) > 1 else "1 số đo"
+    result["nhan_dinh"] = f"{so_mau}: {', '.join(parts)}."
     result["gioi_han"] = (
-        "Các mẫu bằng chứng chưa đủ để kết luận xu hướng tăng liên tục. Mức cảnh báo do bộ phát hiện xác định."
+        "Bản tóm tắt chỉ mô tả số đo trong cửa sổ bằng chứng. Mức cảnh báo do bảng T1/T2/T3 xác định."
     )
     return {"phan_tich": result}
 

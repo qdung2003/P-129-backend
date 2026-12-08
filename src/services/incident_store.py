@@ -359,6 +359,7 @@ async def list_history(
     tu: datetime | None = None,
     den: datetime | None = None,
     limit: int = 100,
+    reconciliation_ids: tuple[int, ...] | None = None,
 ) -> list[dict[str, Any]]:
     if path := _local_path():
         rows = await _local_call(
@@ -369,6 +370,7 @@ async def list_history(
             start=tu,
             end=den,
             limit=limit,
+            reconciliation_ids=reconciliation_ids,
         )
         return [_row_to_history(row) for row in rows]
 
@@ -381,6 +383,10 @@ async def list_history(
         params["can_ho"] = f"eq.{can_ho}"
     if trang_thai:
         params["trang_thai"] = f"eq.{trang_thai}"
+    if reconciliation_ids is not None:
+        missing_result = f"and(trang_thai.eq.{TRANG_THAI_DA_DUYET},ket_qua_thuc_thi.is.null)"
+        ids = ",".join(map(str, reconciliation_ids))
+        params["or"] = f"({missing_result},id.in.({ids}))" if ids else f"({missing_result})"
     if tu and den:
         params["and"] = (
             f"(quyet_dinh_luc.gte.{tu.astimezone(UTC).isoformat()},"

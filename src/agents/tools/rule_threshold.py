@@ -11,11 +11,15 @@ mới đã được thêm vào đó trước khi gọi kiem_tra_rule. Mỗi cả
    (loại tối đa 2 số đo sai, vd cảm biến siêu âm nhảy sai, một số đo gas lỗi). Trung bình cộng
    T3 số còn lại >= cận dưới T1 của dòng → đạt dòng đó.
 2. T2 + T3: cũng lấy T3 + 4 số đo gần nhất, bỏ 2 số nhỏ nhất và 2 số lớn nhất, lấy trung bình cộng T3
-   số còn lại, TRỪ số đo cách T3 giây (một số đo thô) → hiệu. Hiệu >= a × nhiễu đỉnh + b × tốc độ
-   căn cứ → đạt dòng đó; a,b riêng từng cảm biến và mức (HE_SO_T2). Nhiễu đỉnh là hiệu lớn nhất của
-   dòng đó khi chỉ có nhiễu (NHIEU_DINH_SPEED, đo bằng scripts/do_nhieu_dinh_speed.py).
-   Với đà tăng đều r, hiệu chỉ bằng r × (T3 − 3) / 2, nhưng KHÔNG nhân hệ số này vào ngưỡng.
-   Cột cận dưới của BANG_T2 là tốc độ căn cứ, b có đơn vị giây.
+   số còn lại, TRỪ số tham chiếu → hiệu. Số tham chiếu là trung vị của 5 số đo quanh mốc cách T3 giây
+   (_tham_chieu_t2): như phần trung bình, loại được tối đa 2 số đo sai. Trước đây tham chiếu là một số
+   đo thô, nên một số đo sai thấp (vd nhiệt 0 °C giữa lúc 28 °C) làm hiệu vọt lên Khẩn cấp đúng T3
+   giây sau. Với chuỗi tăng đơn điệu, trung vị đó đúng bằng số đo ở mốc cách T3 giây, nên đà tăng
+   thật được phát hiện y như trước.
+   Hiệu >= a × nhiễu đỉnh + b × tốc độ căn cứ → đạt dòng đó; a,b riêng từng cảm biến và mức
+   (HE_SO_T2). Nhiễu đỉnh là hiệu lớn nhất của dòng đó khi chỉ có nhiễu (NHIEU_DINH_SPEED, đo bằng
+   scripts/do_nhieu_dinh_speed.py). Với đà tăng đều r, hiệu chỉ bằng r × (T3 − 3) / 2, nhưng KHÔNG
+   nhân hệ số này vào ngưỡng. Cột cận dưới của BANG_T2 là tốc độ căn cứ, b có đơn vị giây.
 
 Mức của mỗi đường = dòng cao nhất đạt được (0 nếu không dòng nào đạt). Chưa đủ số đo liên tiếp
 (hai số đo cách nhau quá khoang_cach_mau_toi_da_giay là mất liên tục) thì dòng đó chưa đạt.
@@ -125,6 +129,7 @@ BANG_T2: dict[str, tuple[Dong, ...]] = {
 CAC_COT = tuple(BANG_T1)
 
 SO_BO_MOI_DAU = 2  # sau khi xếp theo giá trị: bỏ 2 số nhỏ nhất và 2 số lớn nhất
+SO_DO_THAM_CHIEU_T2 = 2 * SO_BO_MOI_DAU + 1  # 5: trung vị loại được tối đa 2 số đo sai
 
 
 def so_do_t1(giay: float) -> int:
@@ -141,6 +146,8 @@ def so_do_t2(giay: float) -> int:
 # nhất khi chỉ có nhiễu, đo trên dữ liệu mô phỏng 24 giờ × 4 căn (seed 7, nhiễu src/ml/nhieu_cam_bien.py),
 # làm tròn lên 3 chữ số có nghĩa. Đo lại bằng `python -m scripts.do_nhieu_dinh_speed` khi đổi nhiễu cảm
 # biến, T3 hoặc cách tính hiệu.
+# Các giá trị dưới đây đo khi tham chiếu còn là một số đo thô (trước 08/12/2026). Trung vị 5 số dao động
+# ít hơn một số thô nên nhiễu đỉnh thật dự kiến thấp hơn: ngưỡng hiện tại nghiêng về ít báo nhầm, chưa đo lại.
 NHIEU_DINH_SPEED: dict[str, tuple[float, float, float, float]] = {
     "gas_pct_lel": (2.34, 2.37, 2.42, 2.56),
     "khoi_ppm": (1.50, 1.28, 1.01, 0.931),
@@ -148,7 +155,8 @@ NHIEU_DINH_SPEED: dict[str, tuple[float, float, float, float]] = {
     "nhiet_do_C": (0.135, 0.134, 0.132, 0.134),
 }
 # (a, b giây) theo Thấp / Trung bình / Cao / Khẩn cấp, từ eval/results/t2_final_locked.json.
-# Chỉ 5/16 dòng đạt bộ thử mô phỏng; gas/nước còn bỏ sót, lỗi mẫu 0 vẫn có thể báo nhầm.
+# Chỉ 5/16 dòng đạt bộ thử mô phỏng; gas/nước còn bỏ sót. Lỗi mẫu 0 ở số tham chiếu đã hết báo nhầm nhờ
+# trung vị (_tham_chieu_t2); bước nhảy thật vẫn được tính là tăng nhanh (vd nhiệt +1 °C giữ 8 giây).
 HE_SO_T2: dict[str, tuple[tuple[float, float], ...]] = {
     "gas_pct_lel": ((1.0, 127.234401), (1.0, 63.397500), (1.0, 22.432480), (1.0, 9.366360)),
     "khoi_ppm": ((1.0, 8.835960), (1.0, 7.784370), (1.0, 4.023284), (1.0, 2.826216)),
@@ -298,9 +306,16 @@ def _dong_t1_giu_muc(cac_doan: list[ChuoiSoDo], bang: tuple[Dong, ...]) -> tuple
     return dat, tu_doan_truoc
 
 
+def _tham_chieu_t2(gia_tri: list[float], n: int) -> float:
+    """Số tham chiếu của T2: trung vị 5 số đo quanh mốc cách T3 = n giây trước số mới nhất (số đo thứ
+    n + 1 tính từ cuối, cùng 2 số trước và 2 số sau nó). Cửa sổ T3 + 4 số đo luôn chứa đủ 5 số này."""
+    giua = len(gia_tri) - (n + 1)
+    return sorted(gia_tri[giua - SO_BO_MOI_DAU : giua + SO_BO_MOI_DAU + 1])[SO_BO_MOI_DAU]
+
+
 def _dong_t2_giu_muc(cac_doan: list[ChuoiSoDo], cot: str, bang: tuple[Dong, ...]) -> tuple[Dong | None, bool]:
     """T2 + T3: lấy T3 + 4 số đo gần nhất, bỏ 2 số nhỏ nhất và 2 số lớn nhất, hiệu = trung bình cộng T3
-    số còn lại trừ số đo cách T3 giây (số thô, ở T3 số đo trước số mới nhất). Hiệu >= ngưỡng
+    số còn lại trừ số tham chiếu (_tham_chieu_t2: trung vị 5 số quanh mốc cách T3 giây). Hiệu >= ngưỡng
     a × nhiễu đỉnh + b × tốc độ căn cứ thì đạt dòng. Trả (dòng cao nhất đạt, dòng đó lấy ở đoạn trước)."""
     dat, tu_doan_truoc = None, False
     for dong, nguong in zip(bang, nguong_hieu_speed(cot), strict=True):
@@ -310,7 +325,7 @@ def _dong_t2_giu_muc(cac_doan: list[ChuoiSoDo], cot: str, bang: tuple[Dong, ...]
             continue
         gia_tri = [v for _, v in doan]
         con_lai = _bo_hai_dau(gia_tri)
-        hieu = sum(con_lai) / len(con_lai) - gia_tri[-(n + 1)]
+        hieu = sum(con_lai) / len(con_lai) - _tham_chieu_t2(gia_tri, n)
         if hieu >= nguong:
             dat, tu_doan_truoc = dong, doan_truoc
     return dat, tu_doan_truoc

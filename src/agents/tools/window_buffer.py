@@ -1,24 +1,20 @@
 """
 src/agents/tools/window_buffer.py
 ====================================
-Buffer in-memory giữ 15 mẫu gần nhất của mỗi can_ho, dùng cho Bước 3
-(tương quan đa cảm biến theo xu hướng).
+Buffer in-memory giữ SO_MAU_TOI_DA_TRONG_WINDOW mẫu gần nhất của mỗi can_ho, kèm nhãn T1/T2 của
+từng mẫu (correlate_sensors.py ghi vào). Đây là bằng chứng của sự cố (sensor_detection.py,
+incident_pipeline.py): BQL xem lại các số đo đã làm sự cố lên mức.
 
-VÌ SAO IN-MEMORY (không query lại PostgreSQL/Supabase mỗi lần):
-Bước 2 chạy real-time cho mỗi dòng dữ liệu cảm biến mới. Nếu Bước 3
-phải SELECT lại 15 dòng gần nhất từ Supabase mỗi lần, sẽ cộng thêm độ
-trễ mạng (round-trip tới Supabase) - vi phạm yêu cầu "độ trễ cực thấp
-cho sự cố an toàn tính mạng" của SC-04. Agent tự giữ lại 15 mẫu gần
-nhất ngay khi xử lý xong, không cần hỏi lại DB.
+Cỡ cửa sổ: đủ T3 + 4 số đo của dòng Cao và Khẩn cấp dài nhất trong BANG_T1/BANG_T2 (nước Cao:
+60 + 4 = 64), tức đủ mọi số đo mà rule đã xét khi mở hoặc nâng mức sự cố ở nhịp 1 số đo/giây.
+Dòng Thấp, Trung bình (tới 300 + 4 số đo) không mở sự cố nên không cần giữ.
 
-GIỚI HẠN QUAN TRỌNG CẦN NHÓM BIẾT: buffer này sống trong RAM của tiến
-trình agent. Nếu agent restart (deploy lại, crash...), toàn bộ lịch sử
-buffer MẤT - Bước 3 sẽ coi như "chưa đủ dữ liệu" cho đến khi đủ 15 mẫu
-mới tích lũy lại (xem rule "du_du_lieu_de_phan_tich=False" trong
-correlate_sensors.py). Đây là đánh đổi có chủ đích (ưu tiên độ trễ thấp
-hơn độ bền), KHÔNG phải lỗi. Nếu nhóm cần buffer bền qua restart, cần
-thay bằng Redis hoặc bảng phụ trong Postgres - không nằm trong phạm vi
-thiết kế này.
+VÌ SAO IN-MEMORY (không query lại PostgreSQL/Supabase mỗi lần): mỗi số đo đi qua sensor_graph ngay
+khi tới; SELECT lại từ Supabase mỗi lần sẽ cộng thêm độ trễ mạng cho đường cảnh báo an toàn.
+
+GIỚI HẠN: buffer sống trong RAM của tiến trình. Restart (deploy lại, crash...) thì mất, sự cố mở
+ngay sau đó có ít mẫu bằng chứng hơn cho tới khi tích lũy lại. Cần bền qua restart thì thay bằng
+Redis hoặc bảng phụ trong Postgres.
 """
 
 from __future__ import annotations
@@ -26,11 +22,11 @@ from __future__ import annotations
 import threading
 from collections import defaultdict, deque
 
-SO_MAU_TOI_DA_TRONG_WINDOW = 15
+SO_MAU_TOI_DA_TRONG_WINDOW = 64
 
 
 class WindowBuffer:
-    """Singleton giữ deque(maxlen=15) riêng cho mỗi can_ho.
+    """Singleton giữ deque(maxlen=SO_MAU_TOI_DA_TRONG_WINDOW) riêng cho mỗi can_ho.
     Thread-safe bằng 1 Lock chung - vì thao tác append/lấy snapshot
     đều rất nhanh (O(1) amortized), 1 lock chung không gây nghẽn đáng
     kể, đơn giản hơn lock riêng từng can_ho."""
@@ -41,17 +37,15 @@ class WindowBuffer:
         self._lock = threading.Lock()
 
     def them_mau(self, can_ho: str, mau: dict) -> None:
-        """Thêm 1 mẫu mới vào cuối buffer của can_ho. Nếu buffer đã
-        đầy 15 mẫu, mẫu cũ nhất tự động bị đẩy ra (hành vi của deque
-        maxlen)."""
+        """Thêm 1 mẫu mới vào cuối buffer của can_ho. Buffer đầy thì mẫu cũ nhất tự bị đẩy ra
+        (hành vi của deque maxlen)."""
         with self._lock:
             self._buffers[can_ho].append(mau)
 
     def lay_snapshot(self, can_ho: str) -> list[dict]:
         """Trả về BẢN SAO danh sách các mẫu hiện có (cũ nhất trước,
         mới nhất sau cùng), KHÔNG trả về deque gốc - tránh race
-        condition nếu node khác đang them_mau() đồng thời trong khi
-        node phân tích xu hướng đang đọc."""
+        condition nếu node khác đang them_mau() đồng thời."""
         with self._lock:
             return list(self._buffers.get(can_ho, []))
 

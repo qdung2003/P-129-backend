@@ -1,26 +1,29 @@
 """Luồng sự cố tự động: số đo → phát hiện → mở / gộp sự cố → hết hạn duyệt → phân tích nền.
 
 - Phát hiện: BoPhatHienCamBien (sensor_graph đủ 4 bước), bằng chứng là cửa sổ mẫu gần nhất.
-- Chỉ mở sự cố ở mức Cao hoặc Khẩn cấp: Thấp chỉ ghi log, Trung bình chỉ thông báo
-  (schemas.MucNguyHiem).
-- Gộp theo đợt cảnh báo: mỗi căn một sự cố cho tới khi số đo về bình thường. Sự cố đang
-  chờ được nâng mức Cao → Khẩn cấp khi bằng chứng mới nặng hơn; nếu sự cố của đợt đã
-  được quyết định mà mức mới cao hơn thì mở sự cố mới.
+- Chỉ mở sự cố ở mức Cao hoặc Khẩn cấp: Thấp chỉ ghi log; Trung bình thông báo Kỹ thuật BQL và
+  cư dân của căn một lần mỗi đợt, qua kênh stub notification_stub (schemas.MucNguyHiem).
+- Gộp theo đợt cảnh báo: mỗi căn một sự cố cho tới khi hết đợt. Sự cố đang chờ được nâng mức
+  Cao → Khẩn cấp khi bằng chứng mới nặng hơn, và được cập nhật khi đợt có thêm loại sự cố ở đúng
+  mức của sự cố (vd nhiệt lên Cao trong lúc sự cố rò gas Cao đang chờ). Nếu sự cố của đợt đã được
+  quyết định mà mức mới cao hơn hoặc có loại sự cố mới thì mở sự cố mới.
 - Tư vấn và lệnh (incident_advice.py): loại sự cố lấy từ cảm biến ở mức cao nhất. Mở sự cố ngay
-  với hướng dẫn và đề xuất soạn sẵn; ở mức Khẩn cấp (kể cả khi nâng mức) tự chạy lệnh `auto` của
-  action_policy trước. LLM tư vấn (llm_advisor) chạy nền rồi cập nhật giải thích, hướng dẫn bổ
-  sung và đề xuất.
+  với hướng dẫn và đề xuất soạn sẵn; ở mức Khẩn cấp (kể cả khi nâng mức hoặc thêm loại) tự chạy
+  lệnh `auto` của action_policy trước. LLM tư vấn (llm_advisor) chạy nền rồi cập nhật giải thích,
+  hướng dẫn bổ sung và đề xuất.
 - Hết hạn duyệt không được coi là đồng ý: Khẩn cấp chỉ đánh dấu quá hạn và nhắc BQL;
   Cao nâng ưu tiên lên Khẩn cấp, nhắc BQL rồi đánh dấu nếu quá hạn lần nữa.
   Lệnh đề xuất (ngoài lệnh đã tự chạy ở Khẩn cấp) luôn chờ BQL quyết định duyệt hoặc từ chối.
 - Phân tích LLM chạy nền, chỉ BQL thấy; cư dân nhận bản tóm tắt local.
 
 Trạng thái đợt cảnh báo giữ trong bộ nhớ nên chỉ đúng với một process (giống khoá phiên
-chat ở routes.py). Đợt kết thúc khi số đo (đủ 4 đầu dò) về bình thường hoặc số đo của căn ngắt quá
-noi_tiep_dot_canh_bao_toi_da_giay; cảnh báo sau đó mở sự cố mới, không gắn vào sự cố cũ còn
-chờ duyệt. Vừa khởi động (chưa biết gì về căn) thì tra sự cố đang chờ trong kho và chỉ nối tiếp
-khi bằng chứng cuối của nó cách số đo mới không quá khoảng đó; thời hạn duyệt nằm trong kho nên
-worker hết hạn không mất việc.
+chat ở routes.py). Đợt bắt đầu từ số đo không bình thường đầu tiên (Thấp trở lên) và kết thúc khi số
+đo (đủ 4 đầu dò) bình thường liên tục GIAY_BINH_THUONG_KET_THUC_DOT giây, hoặc số đo của căn ngắt quá
+noi_tiep_dot_canh_bao_toi_da_giay. Một số đo bình thường lẻ không kết thúc đợt: mức theo tốc độ
+tăng (T2) chỉ kéo dài vài giây nên mức dao động lên xuống trong cùng một sự việc. Cảnh báo sau khi
+hết đợt mở sự cố mới, không gắn vào sự cố cũ còn chờ duyệt. Vừa khởi động (chưa biết gì về căn) thì
+tra sự cố đang chờ trong kho và chỉ nối tiếp khi bằng chứng cuối của nó cách số đo mới không quá
+noi_tiep_dot_canh_bao_toi_da_giay; thời hạn duyệt nằm trong kho nên worker hết hạn không mất việc.
 """
 
 from __future__ import annotations
@@ -30,13 +33,15 @@ import logging
 import threading
 import weakref
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import ValidationError
 
 from src.agents.evidence_analysis import phan_tich_bang_chung, phan_tich_bang_chung_llm
-from src.agents.tools.llm_advisor import TIMEOUT_EMERGENCY, TIMEOUT_HIGH, llm_advice
+from src.agents.tools.llm_advisor import TIMEOUT_EMERGENCY, TIMEOUT_HIGH, incidents_of, llm_advice, mo_ta_ly_do
+from src.agents.tools.notification_stub import gui_thong_bao
 from src.agents.tools.window_buffer import lay_window_buffer
 from src.config import get_settings
 from src.models.incidents import CanhBaoRequest
@@ -53,13 +58,28 @@ THONG_BAO_CHO_BQL = (
 _HANG_MUC = {"cao": 1, "khan_cap": 2}
 _COT_SO_DO = ("nhiet_do", "khoi", "gas", "nuoc")
 _SO_LAN_THU_CAP_NHAT = 3
+GIAY_BINH_THUONG_KET_THUC_DOT = 60
+
+
+@dataclass
+class _Dot:
+    """Đợt cảnh báo đang diễn ra của một căn (xem docstring module)."""
+
+    lan_cuoi: datetime  # số đo không bình thường gần nhất của đợt
+    su_kien_id: int | None = None  # sự cố của đợt; None = đợt chưa lên mức Cao
+    muc_do: str | None = None  # mức của sự cố đó: "cao" | "khan_cap"
+    loai_su_co: frozenset[str] = frozenset()  # loại sự cố đã ghi vào sự cố
+    da_bao_trung_binh: bool = False
+    # Đợt bắt đầu khi chưa biết gì về căn (vừa khởi động): sự cố đang chờ trong kho có thể thuộc đợt này.
+    tra_kho: bool = False
+
 
 _bo_phat_hien = BoPhatHienCamBien()
 _khoa_phat_hien = threading.Lock()
-# can_ho -> đợt cảnh báo đang diễn ra: (su_kien_id, mức cao nhất đã mở trong đợt, thời điểm số đo
-# không bình thường gần nhất của đợt). None = đợt đã kết thúc trong process này; không có khóa = chưa
-# biết (vừa khởi động) → tra sự cố đang chờ trong kho.
-_dot_canh_bao: dict[str, tuple[int, str, datetime] | None] = {}
+# can_ho -> đợt cảnh báo đang diễn ra. None = không có đợt; không có khóa = chưa biết (vừa khởi động).
+_dot_canh_bao: dict[str, _Dot | None] = {}
+# can_ho -> thời điểm số đo đầu của chuỗi số đo bình thường (đủ 4 đầu dò) liên tục hiện tại.
+_binh_thuong_tu: dict[str, datetime] = {}
 _khoa_can_ho: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 _tac_vu_nen: set[asyncio.Task] = set()
 
@@ -74,6 +94,7 @@ def dat_lai_trang_thai() -> None:
         _bo_phat_hien = BoPhatHienCamBien()
         lay_window_buffer().xoa_het()
     _dot_canh_bao.clear()
+    _binh_thuong_tu.clear()
 
 
 def _khoa(can_ho: str) -> asyncio.Lock:
@@ -190,19 +211,69 @@ async def xu_ly_so_do(sensor_row: dict[str, Any]) -> dict[str, Any]:
     # sensor_graph chạy asyncio.run riêng → đặt trong thread, không chặn event loop.
     ket_qua = await asyncio.to_thread(_danh_gia, row)
     trang_thai = ket_qua["trang_thai"]
-    thieu_dau_do = any(row[cot] is None for cot in _COT_SO_DO)
-    if trang_thai == "binh_thuong" and not thieu_dau_do:
-        _dot_canh_bao[can_ho] = None  # về bình thường: hết đợt
-    # Thiếu đầu dò mà phần còn lại bình thường: chưa biết cảm biến đã mất về bình thường chưa, nên
-    # không kết thúc đợt (cũng không kéo dài); đợt tự hết sau noi_tiep_dot_canh_bao_toi_da_giay.
-    elif trang_thai == "theo_doi" and (dot := _dot_canh_bao.get(can_ho)) is not None:
-        # Thấp / Trung bình giữa đợt: đợt còn tiếp diễn, trừ khi số đo đã ngắt quá lâu.
-        _dot_canh_bao[can_ho] = (dot[0], dot[1], thoi_gian) if _con_trong_dot(dot[2], thoi_gian) else None
-    if trang_thai != "canh_bao":
-        return {"trang_thai": trang_thai, "muc_do": ket_qua.get("muc_do")}
+    ket_qua_tra = {"trang_thai": trang_thai, "muc_do": ket_qua.get("muc_do")}
+    if trang_thai == "binh_thuong":
+        if any(row[cot] is None for cot in _COT_SO_DO):
+            # Thiếu đầu dò mà phần còn lại bình thường: chưa biết cảm biến đã mất về bình thường chưa, nên
+            # không tính vào chuỗi bình thường (cũng không kéo dài đợt); đợt tự hết sau
+            # noi_tiep_dot_canh_bao_toi_da_giay.
+            _binh_thuong_tu.pop(can_ho, None)
+        elif (thoi_gian - _binh_thuong_tu.setdefault(can_ho, thoi_gian)).total_seconds() >= (
+            GIAY_BINH_THUONG_KET_THUC_DOT
+        ):
+            _dot_canh_bao[can_ho] = None  # bình thường liên tục đủ lâu: hết đợt
+        return ket_qua_tra
+    if trang_thai not in ("theo_doi", "canh_bao"):
+        return ket_qua_tra  # bản tin cũ / trùng thời điểm: không đổi đợt
+
+    _binh_thuong_tu.pop(can_ho, None)
+    if trang_thai == "theo_doi":
+        dot = _dot_cho_muc_thap(can_ho, thoi_gian)
+        # Đợt đã có sự cố (Cao/Khẩn cấp) thì BQL và cư dân đã được báo qua sự cố đó.
+        if ket_qua["muc_do"] == "trung_binh" and dot.su_kien_id is None and not dot.da_bao_trung_binh:
+            dot.da_bao_trung_binh = True
+            _bao_trung_binh(can_ho, ket_qua)
+            ket_qua_tra["da_thong_bao"] = True
+        return ket_qua_tra
 
     su_co = await _mo_hoac_gop_su_co(can_ho, ket_qua, thoi_gian)
-    return {"trang_thai": trang_thai, "muc_do": ket_qua["muc_do"], **su_co}
+    return {**ket_qua_tra, **su_co}
+
+
+def _dot_cho_muc_thap(can_ho: str, thoi_gian: datetime) -> _Dot:
+    """Thấp / Trung bình: kéo dài đợt đang diễn ra, hoặc bắt đầu đợt mới chưa có sự cố. Không tra kho
+    (không gọi mạng cho số đo mức thấp); đợt bắt đầu ngay sau khởi động được đánh dấu để cảnh báo Cao
+    sau đó tra sự cố đang chờ (_dot_hien_tai)."""
+    dot = _dot_canh_bao.get(can_ho)
+    if dot is not None and _con_trong_dot(dot.lan_cuoi, thoi_gian):
+        dot.lan_cuoi = thoi_gian
+        return dot
+    dot = _Dot(lan_cuoi=thoi_gian, tra_kho=can_ho not in _dot_canh_bao)
+    _dot_canh_bao[can_ho] = dot
+    return dot
+
+
+def _bao_trung_binh(can_ho: str, ket_qua: dict[str, Any]) -> None:
+    """Mức Trung bình: thông báo Kỹ thuật BQL và cư dân của căn (kênh stub notification_stub, ghi file).
+    Không mở sự cố, không đề xuất lệnh, không gọi LLM. Vừa khởi động thì có thể báo lại một đợt đã báo
+    trước đó (trạng thái đã báo chỉ nằm trong bộ nhớ)."""
+    kq3 = _kq3(ket_qua)
+    ly_do = "; ".join(mo_ta_ly_do(kq3.ket_qua_buoc2.ket_qua_rule)) if kq3 is not None else ""
+    chi_tiet = f": {ly_do}" if ly_do else ""
+    gui_thong_bao(
+        "ky_thuat_bql",
+        f"Căn {can_ho} có cảm biến ở mức Trung bình{chi_tiet}. Đề nghị kiểm tra; chưa có lệnh nào được đề xuất.",
+        "TRUNG_BINH",
+        can_ho,
+    )
+    gui_thong_bao(
+        "cu_dan_can_ho",
+        f"Cảm biến trong căn hộ của bạn ghi nhận bất thường mức Trung bình{chi_tiet}. "
+        "BQL đã được thông báo để kiểm tra; hãy báo BQL nếu ngửi thấy gas, thấy khói hoặc nước tràn.",
+        "TRUNG_BINH",
+        can_ho,
+    )
+    logger.info("[TRUNG BÌNH] Đã thông báo BQL và cư dân căn %s", can_ho)
 
 
 def _con_trong_dot(lan_cuoi: datetime | None, thoi_gian: datetime) -> bool:
@@ -230,23 +301,29 @@ def _bang_chung_lien_tuc(bang_chung: list[dict[str, Any]]) -> list[dict[str, Any
     return bang_chung[max(0, bat_dau) :]
 
 
-async def _dot_hien_tai(can_ho: str, thoi_gian: datetime) -> tuple[int, str] | None:
-    """(su_kien_id, mức của đợt) mà cảnh báo lúc `thoi_gian` thuộc về, hoặc None để mở sự cố mới."""
-    if can_ho in _dot_canh_bao:
-        dot = _dot_canh_bao[can_ho]
-        if dot is not None and _con_trong_dot(dot[2], thoi_gian):
-            return dot[0], dot[1]
-        return None  # đợt trước đã kết thúc trong process này: không gắn vào sự cố cũ
+async def _dot_hien_tai(can_ho: str, thoi_gian: datetime) -> _Dot:
+    """Đợt mà cảnh báo lúc `thoi_gian` thuộc về; đợt trước đã kết thúc thì bắt đầu đợt mới (chưa có sự
+    cố, không gắn vào sự cố cũ còn chờ duyệt)."""
+    dot = _dot_canh_bao.get(can_ho)
+    if dot is None or not _con_trong_dot(dot.lan_cuoi, thoi_gian):
+        dot = _Dot(lan_cuoi=thoi_gian, tra_kho=can_ho not in _dot_canh_bao)
+        _dot_canh_bao[can_ho] = dot
+    dot.lan_cuoi = thoi_gian
+    if not dot.tra_kho or dot.su_kien_id is not None:
+        return dot
 
     # Vừa khởi động: nối tiếp sự cố đang chờ của căn nếu bằng chứng của nó còn gần.
     dang_cho = await incident_store.pending_for_apartment(can_ho)
+    dot.tra_kho = False
     if dang_cho is not None and _con_trong_dot(_mau_cuoi(dang_cho), thoi_gian):
-        return dang_cho["su_kien_id"], dang_cho.get("muc_do") or "cao"
-    if dang_cho is not None:
+        dot.su_kien_id = dang_cho["su_kien_id"]
+        dot.muc_do = dang_cho.get("muc_do") or "cao"
+        dot.loai_su_co = frozenset((dang_cho.get("tu_van") or {}).get("loai_su_co") or [])
+    elif dang_cho is not None:
         logger.info(
             "Không nối tiếp sự cố %s của %s: bằng chứng cuối đã cũ, mở sự cố mới", dang_cho["su_kien_id"], can_ho
         )
-    return None
+    return dot
 
 
 def _kq3(ket_qua: dict[str, Any]) -> KetQuaBuoc3 | None:
@@ -280,32 +357,11 @@ async def _mo_hoac_gop_su_co(can_ho: str, ket_qua: dict[str, Any], thoi_gian: da
     kq3 = _kq3(ket_qua)
     async with _khoa(can_ho):
         dot = await _dot_hien_tai(can_ho, thoi_gian)
-
-        if dot is not None:
-            su_kien_id, muc_dot = dot
-            _dot_canh_bao[can_ho] = (su_kien_id, muc_dot, thoi_gian)
-            if _HANG_MUC[muc_moi] <= _HANG_MUC[muc_dot]:
-                return {"su_kien_id": su_kien_id, "tao_moi": False, "nang_muc": False}
-
-            now = datetime.now(UTC)
-            gan_day = await incident_store.hanh_dong_gan_day(can_ho)
-            ket_qua_cap_nhat, su_co = await _cap_nhat_co_thu_lai(
-                su_kien_id, lambda current: _nang_muc_phat_hien(current, ket_qua, kq3, gan_day, now)
-            )
-            if ket_qua_cap_nhat in ("da_cap_nhat", "khong_doi", "xung_dot"):
-                if ket_qua_cap_nhat != "xung_dot":
-                    _dot_canh_bao[can_ho] = (su_kien_id, muc_moi, thoi_gian)
-                if ket_qua_cap_nhat == "da_cap_nhat":
-                    _log_lenh_tu_dong(su_co, now)
-                    _len_lich_phan_tich(su_kien_id)
-                    _len_lich_tu_van(su_kien_id, kq3, muc_moi, incident_advice.da_tu_dong(su_co["phan_tich"]))
-                return {
-                    "su_kien_id": su_kien_id,
-                    "tao_moi": False,
-                    "nang_muc": ket_qua_cap_nhat == "da_cap_nhat",
-                    **({"hitl_status": su_co["trang_thai"]} if su_co else {}),
-                }
-            # khong_con_cho: sự cố của đợt đã được quyết định mà mức mới cao hơn → mở sự cố mới.
+        if dot.su_kien_id is not None:
+            gop = await _gop_vao_su_co(dot, can_ho, ket_qua, kq3)
+            if gop is not None:
+                return gop
+            # Sự cố của đợt đã được quyết định mà đợt nặng hơn hoặc có loại sự cố mới → mở sự cố mới.
 
         now = datetime.now(UTC)
         tu_van = incident_advice.tu_van_ban_dau(
@@ -320,7 +376,8 @@ async def _mo_hoac_gop_su_co(can_ho: str, ket_qua: dict[str, Any], thoi_gian: da
             tu_van=tu_van,
         )
         created = await incident_store.create_from_evidence(can_ho, ket_qua["bang_chung"], phan_tich)
-        _dot_canh_bao[can_ho] = (created["su_kien_id"], muc_moi, thoi_gian)
+        dot.su_kien_id, dot.muc_do = created["su_kien_id"], muc_moi
+        dot.loai_su_co = frozenset(tu_van["tu_van"]["loai_su_co"])
         _log_lenh_tu_dong(created, now)
         _len_lich_phan_tich(created["su_kien_id"])
         _len_lich_tu_van(created["su_kien_id"], kq3, muc_moi, incident_advice.da_tu_dong(phan_tich))
@@ -337,6 +394,72 @@ async def _mo_hoac_gop_su_co(can_ho: str, ket_qua: dict[str, Any], thoi_gian: da
             "nang_muc": False,
             "hitl_status": created["trang_thai"],
         }
+
+
+async def _gop_vao_su_co(
+    dot: _Dot, can_ho: str, ket_qua: dict[str, Any], kq3: KetQuaBuoc3 | None
+) -> dict[str, Any] | None:
+    """Gộp cảnh báo vào sự cố của đợt: nâng mức nếu nặng hơn, cập nhật nếu cùng mức mà có loại sự cố
+    mới, còn lại chỉ gộp. None = sự cố đã được quyết định mà cảnh báo này cần sự cố mới."""
+    su_kien_id, muc_moi = dot.su_kien_id, ket_qua["muc_do"]
+    nang_muc = _HANG_MUC[muc_moi] > _HANG_MUC[dot.muc_do]
+    loai_moi = muc_moi == dot.muc_do and kq3 is not None and bool(set(incidents_of(kq3)) - dot.loai_su_co)
+    if not (nang_muc or loai_moi):
+        return {"su_kien_id": su_kien_id, "tao_moi": False, "nang_muc": False}
+
+    now = datetime.now(UTC)
+    gan_day = await incident_store.hanh_dong_gan_day(can_ho)
+
+    def bien_doi(current: dict[str, Any]) -> ThayDoi:
+        if nang_muc:
+            return _nang_muc_phat_hien(current, ket_qua, kq3, gan_day, now)
+        return _them_loai_phat_hien(current, ket_qua, kq3, gan_day, now)
+
+    trang_thai, su_co = await _cap_nhat_co_thu_lai(su_kien_id, bien_doi)
+    if trang_thai == "khong_con_cho":
+        return None
+    if su_co is not None:  # da_cap_nhat / khong_doi: đồng bộ đợt theo bản ghi
+        dot.muc_do = su_co.get("muc_do") or muc_moi
+        dot.loai_su_co = frozenset((su_co.get("tu_van") or {}).get("loai_su_co") or [])
+    if trang_thai == "da_cap_nhat":
+        _log_lenh_tu_dong(su_co, now)
+        _len_lich_phan_tich(su_kien_id)
+        _len_lich_tu_van(su_kien_id, kq3, dot.muc_do, incident_advice.da_tu_dong(su_co["phan_tich"]))
+    return {
+        "su_kien_id": su_kien_id,
+        "tao_moi": False,
+        "nang_muc": nang_muc and trang_thai == "da_cap_nhat",
+        **({"them_loai_su_co": True} if loai_moi and trang_thai == "da_cap_nhat" else {}),
+        **({"hitl_status": su_co["trang_thai"]} if su_co else {}),
+    }
+
+
+def _them_loai_phat_hien(
+    su_co: dict[str, Any],
+    ket_qua: dict[str, Any],
+    kq3: KetQuaBuoc3 | None,
+    da_chay_gan_day: set[str],
+    now: datetime,
+) -> ThayDoi:
+    """Cùng mức, có thêm loại sự cố (incident_advice.them_loai_su_co): cập nhật loại, lệnh tự chạy (Khẩn
+    cấp), đề xuất, và thay bằng chứng bằng cửa sổ hiện tại. Thời hạn duyệt giữ nguyên."""
+    hitl = dict(su_co["phan_tich"].get("hitl") or {})
+    if kq3 is None or hitl.get("muc_do") != ket_qua["muc_do"]:
+        return None
+    tu_van = incident_advice.them_loai_su_co(
+        su_co["phan_tich"], kq3, ket_qua["muc_do"], da_chay_gan_day=da_chay_gan_day, now=now
+    )
+    if tu_van is None:
+        return None
+    phan_tich = tao_phan_tich(
+        su_co["can_ho"],
+        ket_qua["bang_chung"],
+        hitl=hitl,
+        ly_do_phat_hien=ket_qua.get("ly_do"),
+        do_la=ket_qua.get("do_la"),
+        tu_van=tu_van,
+    )
+    return phan_tich, ket_qua["bang_chung"]
 
 
 def _nang_muc_phat_hien(

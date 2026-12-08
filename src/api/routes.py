@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from langgraph.types import Command
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.agents.graph import agent
 from src.api.auth import ROLE_BQL, CurrentUser, require_bql, require_user, scope_apartment
@@ -247,6 +247,22 @@ async def lich_su_su_co(
         raise _store_error(exc) from exc
     if user.role != ROLE_BQL:
         items = [incident_pipeline.an_phan_tich_llm(item) for item in items]
+    return IncidentHistoryResponse(du_lieu=[IncidentHistoryItem(**item) for item in items])
+
+
+@router.get("/su_co/can_doi_soat", response_model=IncidentHistoryResponse)
+async def su_co_can_doi_soat(
+    _nguoi_xem: Annotated[str, Depends(require_bql)],
+    su_kien_id: Annotated[
+        list[Annotated[int, Field(gt=0, le=9_007_199_254_740_991)]] | None,
+        Query(max_length=100),
+    ] = None,
+) -> IncidentHistoryResponse:
+    """Sự cố đã duyệt thiếu kết quả thực thi và các sự cố BQL muốn xác nhận lại."""
+    try:
+        items = await incident_store.list_history(reconciliation_ids=tuple(su_kien_id or ()))
+    except SupabaseStoreError as exc:
+        raise _store_error(exc) from exc
     return IncidentHistoryResponse(du_lieu=[IncidentHistoryItem(**item) for item in items])
 
 

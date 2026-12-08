@@ -43,7 +43,7 @@ from src.agents.tools.action_policy import (
     proposable_actions,
 )
 from src.config import get_settings
-from src.models.schemas import KetQuaBuoc3, MucNguyHiem
+from src.models.schemas import KetQuaBuoc3, KetQuaRule, MucNguyHiem
 
 log = logging.getLogger(__name__)
 
@@ -100,6 +100,50 @@ def incidents_of(kq3: KetQuaBuoc3) -> list[str]:
     return detect_incidents([cot for cot, muc in muc_tung_cam_bien.items() if muc == cao_nhat])
 
 
+# ----------------------------------------------------------------------
+# Lý do theo bảng T1/T2/T3, viết cho người đọc (BQL, LLM)
+# ----------------------------------------------------------------------
+TEN_MUC: dict[int, str] = {0: "An toàn", 1: "Thấp", 2: "Trung bình", 3: "Cao", 4: "Khẩn cấp"}
+_TEN_CAM_BIEN: dict[str, tuple[str, str]] = {
+    "nhiet_do_C": ("nhiệt độ", "°C"),
+    "khoi_ppm": ("khói", "ppm"),
+    "gas_pct_lel": ("khí gas", "%LEL"),
+    "muc_nuoc_cm": ("mực nước", "cm"),
+}
+
+
+def _so(gia_tri: float) -> str:
+    return f"{round(gia_tri, 2):g}"
+
+
+def mo_ta_ly_do(rule: KetQuaRule) -> list[str]:
+    """Mỗi cảm biến từ mức Thấp trở lên một câu, mức cao trước, vd "khói 350 ppm (giá trị: Cao; tốc độ
+    tăng: Khẩn cấp)". Giá trị là đường T1 + T3, tốc độ tăng là đường T2 + T3 (rule_threshold.py); cảm biến
+    mất đầu dò ghi thêm "giữ mức cuối vì mất đầu dò"."""
+    thu_tu = list(_TEN_CAM_BIEN)
+    cac_cot = sorted(
+        (cot for cot, muc in rule.muc_tung_cam_bien.items() if muc >= MucNguyHiem.THAP),
+        key=lambda cot: (-rule.muc_tung_cam_bien[cot], thu_tu.index(cot) if cot in thu_tu else len(thu_tu)),
+    )
+    cau: list[str] = []
+    for cot in cac_cot:
+        ten, don_vi = _TEN_CAM_BIEN.get(cot, (cot, ""))
+        gia_tri = rule.chi_tiet_vuot_nguong.get(cot)
+        dau = f"{ten} {_so(gia_tri)} {don_vi}".rstrip() if gia_tri is not None else ten
+        phan = [
+            f"{duong}: {TEN_MUC[muc]}"
+            for duong, muc in (
+                ("giá trị", rule.muc_threshold_tung_cam_bien.get(cot, 0)),
+                ("tốc độ tăng", rule.muc_speed_tung_cam_bien.get(cot, 0)),
+            )
+            if muc >= MucNguyHiem.THAP
+        ] or [f"mức {TEN_MUC[rule.muc_tung_cam_bien[cot]]}"]
+        if cot in rule.cam_bien_giu_muc:
+            phan.append("giữ mức cuối vì mất đầu dò")
+        cau.append(f"{dau} ({'; '.join(phan)})")
+    return cau
+
+
 def _catalog(level: MucNguyHiem, incidents: list[str]) -> frozenset[str]:
     """Hành động LLM được đề xuất. CAO: mọi hành động liên quan. KHAN_CAP: bỏ phần code
     đã tự chạy (phần còn lại vẫn chờ HITL). Mức khác: rỗng."""
@@ -149,13 +193,15 @@ def default_actions(incidents: Iterable[str]) -> list[str]:
 
 def template_advice(kq3: KetQuaBuoc3, level: MucNguyHiem) -> Advice:
     """Tư vấn cố định, đồng bộ, KHÔNG BAO GIỜ lỗi."""
-    return template_for(incidents_of(kq3), kq3.ket_qua_buoc2.ket_qua_rule.ly_do_rule, level)
+    return template_for(incidents_of(kq3), mo_ta_ly_do(kq3.ket_qua_buoc2.ket_qua_rule), level)
 
 
 def template_for(incidents: Iterable[str], reasons: Iterable[str], level: MucNguyHiem) -> Advice:
-    """Như template_advice nhưng nhận sẵn loại sự cố và lý do rule (vd sự cố BQL tự mở)."""
+    """Như template_advice nhưng nhận sẵn loại sự cố và lý do đã viết cho người đọc (mo_ta_ly_do, hoặc lý
+    do BQL nhập khi tự mở sự cố)."""
     incidents = list(incidents)
-    explanation = f"Mức {level.name}. Lý do rule: {', '.join(reasons) or 'không có'}."
+    reasons = [r for r in reasons if r]
+    explanation = f"Mức {TEN_MUC[level]}: {'; '.join(reasons)}." if reasons else f"Mức {TEN_MUC[level]}."
 
     guide: list[str] = []
     for inc in incidents:
@@ -181,9 +227,13 @@ def _prompt(kq3: KetQuaBuoc3, level: MucNguyHiem, da_tu_dong: Iterable[str]) -> 
             k: v for k, v in kq3.ket_qua_buoc2.du_lieu_goc.items() if k not in ("can_ho", "timestamp")
         },
         "loai_su_co": incidents or ["chua_xac_dinh"],
-        "ly_do_rule": rule.ly_do_rule,
+        "ly_do": mo_ta_ly_do(rule),
         "vuot_nguong": rule.chi_tiet_vuot_nguong,
         "muc_tung_cam_bien": {cot: MucNguyHiem(m).name for cot, m in rule.muc_tung_cam_bien.items()},
+        # Hai đường của bảng T1/T2/T3; muc_tung_cam_bien là mức cao hơn của hai đường.
+        "muc_theo_gia_tri": {cot: MucNguyHiem(m).name for cot, m in rule.muc_threshold_tung_cam_bien.items()},
+        "muc_theo_toc_do": {cot: MucNguyHiem(m).name for cot, m in rule.muc_speed_tung_cam_bien.items()},
+        "cam_bien_giu_muc": rule.cam_bien_giu_muc,
         "toc_do_tang_moi_giay": rule.t2_tung_cam_bien,
         "da_tu_dong_thuc_thi": sorted(da_tu_dong),
         "danh_muc_hanh_dong": {n: ACTIONS[n].desc for n in sorted(_catalog(level, incidents))},

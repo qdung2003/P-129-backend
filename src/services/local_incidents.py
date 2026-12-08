@@ -96,6 +96,7 @@ def list_incidents(
     start: datetime | None = None,
     end: datetime | None = None,
     limit: int,
+    reconciliation_ids: tuple[int, ...] | None = None,
 ) -> list[dict]:
     filters = [
         ("can_ho = ?", apartment),
@@ -103,8 +104,17 @@ def list_incidents(
         ("quyet_dinh_luc >= ?", start.astimezone(UTC).isoformat(timespec="microseconds") if start else None),
         ("quyet_dinh_luc <= ?", end.astimezone(UTC).isoformat(timespec="microseconds") if end else None),
     ]
-    where = " and ".join(clause for clause, value in filters if value is not None) or "1=1"
+    clauses = [clause for clause, value in filters if value is not None]
     params = [value for _, value in filters if value is not None]
+    if reconciliation_ids is not None:
+        missing_result = "trang_thai = 'da_duyet' and ket_qua_thuc_thi is null"
+        if reconciliation_ids:
+            placeholders = ", ".join("?" for _ in reconciliation_ids)
+            clauses.append(f"(({missing_result}) or id in ({placeholders}))")
+            params.extend(reconciliation_ids)
+        else:
+            clauses.append(f"({missing_result})")
+    where = " and ".join(clauses) or "1=1"
     with _connect(path) as db:
         rows = db.execute(f"select * from su_co where {where} order by id desc limit ?", (*params, limit))
         return [_serialize(row) for row in rows]
