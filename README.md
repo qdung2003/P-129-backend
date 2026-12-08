@@ -44,10 +44,10 @@ uvicorn src.main:app --reload
   câu trả lời ghi rõ `[Offline — không gọi LLM]`, không tự chạy tool rủi ro.
 - Tra cứu đọc tài liệu Markdown trong `knowledge/`, không cần vector database.
   `mcp_knowledge_lookup` dùng cầu nối JSON-RPC cục bộ, không kết nối server MCP ngoài.
-- Phân tích/tư vấn sự cố chỉ gọi LLM khi `INCIDENT_ANALYSIS_LLM=true` và có API key.
-  Mặc định tắt để tránh gửi dữ liệu và phát sinh phí ngoài ý muốn. `/api/v1/status`
-  cho biết chế độ `offline`/`configured` và trạng thái bật LLM sự cố; `configured`
-  chỉ nghĩa là có key, không chứng minh key/model/quota đã được kiểm tra với provider.
+- Tư vấn Bước 4 ở mức Cao/Khẩn cấp gọi LLM khi có API key, không cần `INCIDENT_ANALYSIS_LLM`.
+  Phân tích bằng chứng bằng LLM vẫn cần `INCIDENT_ANALYSIS_LLM=true` và API key.
+  `/api/v1/status` cho biết chế độ `offline`/`configured` và trạng thái phân tích bằng chứng;
+  `configured` chỉ nghĩa là có key, không chứng minh key/model/quota đã được kiểm tra với provider.
 - Không có Supabase key: môi trường development lưu sự cố bằng SQLite local.
 - Auth cần Supabase; đọc số đo lưu trên Supabase cần cấu hình `DB_*`.
 - MQTT mặc định tắt; bật và cấu hình broker nếu cần nhận số đo trực tiếp.

@@ -24,9 +24,8 @@ class Settings(BaseSettings):
     # Ngắt lâu hơn (hoặc sự cố đang chờ trong kho có bằng chứng cuối cũ hơn, lúc vừa khởi động) thì cảnh
     # báo mới mở sự cố mới, không gắn vào sự cố cũ (src/services/incident_pipeline.py).
     noi_tiep_dot_canh_bao_toi_da_giay: int = Field(default=600, ge=10)
-    # Bật LLM cho sự cố (cần OPENAI_API_KEY); tắt thì chỉ dùng bản local/template:
-    # - phân tích bằng chứng chạy nền (evidence_analysis.py, chỉ BQL thấy);
-    # - tư vấn Bước 4 mức CAO/KHAN_CAP của graph SC-04 (llm_advisor.py).
+    # Bật phân tích bằng chứng bằng LLM (cần OPENAI_API_KEY, chỉ BQL thấy).
+    # Tư vấn Bước 4 của graph SC-04 (llm_advisor.py) không dùng cờ này.
     incident_analysis_llm: bool = False
 
     @property

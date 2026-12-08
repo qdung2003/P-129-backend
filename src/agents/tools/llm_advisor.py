@@ -13,10 +13,9 @@ LLM KHÔNG ĐƯỢC:
   - Thấy mã căn hộ hay thời điểm (bảo mật vị trí): prompt dùng ký hiệu {CAN_HO}, code
     thay lại bằng mã thật SAU KHI đã kiểm tra đầu ra.
 
-Bật bằng INCIDENT_ANALYSIS_LLM=1 và OPENAI_API_KEY (mặc định tắt, giống phân tích bằng
-chứng ở evidence_analysis.py); model là MODEL_CLASSIFY (mặc định gpt-6-luna) qua
-src/services/llm.py; prompt ở
-prompts/llm_advisor.md. Tắt, thiếu key, timeout, API lỗi, JSON sai schema, vi phạm
+Bật khi có OPENAI_API_KEY, không phụ thuộc cờ INCIDENT_ANALYSIS_LLM dành cho phân tích
+bằng chứng. Model là MODEL_CLASSIFY (mặc định gpt-6-luna) qua src/services/llm.py;
+prompt ở prompts/llm_advisor.md. Thiếu key, timeout, API lỗi, JSON sai schema hoặc vi phạm
 guardrail -> trả None / dùng template. Module này KHÔNG ném exception ra ngoài, để không
 làm sập node cảnh báo.
 """
@@ -234,8 +233,7 @@ def _violations(out: _LLMOut) -> list[str]:
 # GỌI LLM
 # ----------------------------------------------------------------------
 def _llm_dang_bat() -> bool:
-    settings = get_settings()
-    return bool(settings.incident_analysis_llm and settings.openai_api_key)
+    return bool(get_settings().openai_api_key)
 
 
 async def _call_llm(system: str, user: str) -> str:
@@ -267,7 +265,7 @@ async def llm_advice(
     `da_tu_dong`: hành động code ĐÃ tự chạy (LLM chỉ được nói đã thực thi những hành
     động này). Không ném exception (trừ CancelledError của asyncio)."""
     if not _llm_dang_bat():
-        log.info("LLM tư vấn đang tắt (INCIDENT_ANALYSIS_LLM) hoặc thiếu OPENAI_API_KEY -> dùng template")
+        log.info("Thiếu OPENAI_API_KEY -> dùng template tư vấn")
         return None
 
     try:
