@@ -82,7 +82,10 @@ class Settings(BaseSettings):
     # Đăng nhập bằng username (src/api/auth.py) + ghi sự cố (src/services/incident_store.py)
     # — chỉ backend dùng, KHÔNG đặt vào VITE_*.
     supabase_service_role_key: str = ""
-    # Dev không có service key (hoặc ép bằng FORCE_LOCAL_INCIDENT_DB) → sự cố lưu SQLite local.
+    # Development: FORCE_LOCAL_INCIDENT_DB=true (hoặc thiếu mọi khóa Supabase) → sự cố lưu SQLite local
+    # (incident_store._local_path). Đăng nhập vẫn cần supabase_service_role_key (khóa ký token phiên,
+    # api/auth.py), nên dùng qua giao diện thì bật FORCE_LOCAL_INCIDENT_DB và giữ key; thiếu key chỉ còn
+    # dùng được trong test và script.
     local_incident_db: str = "data/incidents.sqlite3"
     force_local_incident_db: bool = False
     db_host: str = ""

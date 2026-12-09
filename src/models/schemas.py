@@ -12,6 +12,15 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+# Vị trí cảm biến (topic building/<vị trí>/sensors): "0" là hành lang chung, "1"-"4" là căn hộ.
+VI_TRI_HANH_LANG = "0"
+
+
+def ten_vi_tri(can_ho: str) -> str:
+    """Tên vị trí để đặt giữa câu: "hành lang chung" hoặc "căn hộ 2" (khớp positionName ở frontend)."""
+    return "hành lang chung" if can_ho == VI_TRI_HANH_LANG else f"căn hộ {can_ho}"
+
+
 # ================================================================
 # [SC-04] AI Agent Phát Hiện Bất Thường Cảm Biến IoT — Bước 2
 # ================================================================

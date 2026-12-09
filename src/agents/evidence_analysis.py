@@ -4,6 +4,7 @@ import json
 import logging
 
 from src.agents.prompts import load_prompt
+from src.agents.tools.isolation_forest import do_la_cho_llm
 from src.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -60,9 +61,7 @@ def phan_tich_bang_chung(state):
     parts = [_mo_ta_cam_bien(samples, key, name, unit) for key, name, unit in _CAM_BIEN]
     so_mau = f"{len(samples)} số đo" if len(samples) > 1 else "1 số đo"
     result["nhan_dinh"] = f"{so_mau}: {', '.join(parts)}."
-    result["gioi_han"] = (
-        "Bản tóm tắt chỉ mô tả số đo trong cửa sổ bằng chứng. Mức cảnh báo do bảng T1/T2/T3 xác định."
-    )
+    result["gioi_han"] = "Bản tóm tắt chỉ mô tả số đo trong cửa sổ bằng chứng. Mức cảnh báo do bảng T1/T2/T3 xác định."
     return {"phan_tich": result}
 
 
@@ -100,8 +99,9 @@ def phan_tich_bang_chung_llm(state):
                         {
                             "muc_do_phat_hien": state.get("muc_do"),
                             "so_do": readings,
-                            # Câu độ lạ so với chính vị trí (mục 4.4), None nếu chưa có hồ sơ
-                            "do_la": state.get("do_la"),
+                            # Câu độ lạ so với chính vị trí (mục 4.4), đã bỏ mã vị trí và giờ;
+                            # None nếu chưa có hồ sơ
+                            "do_la": do_la_cho_llm(state.get("do_la")),
                         },
                         ensure_ascii=False,
                         allow_nan=False,

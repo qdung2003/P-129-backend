@@ -197,8 +197,7 @@ def template_advice(kq3: KetQuaBuoc3, level: MucNguyHiem) -> Advice:
 
 
 def template_for(incidents: Iterable[str], reasons: Iterable[str], level: MucNguyHiem) -> Advice:
-    """Như template_advice nhưng nhận sẵn loại sự cố và lý do đã viết cho người đọc (mo_ta_ly_do, hoặc lý
-    do BQL nhập khi tự mở sự cố)."""
+    """Như template_advice nhưng nhận sẵn loại sự cố và lý do đã viết cho người đọc (mo_ta_ly_do)."""
     incidents = list(incidents)
     reasons = [r for r in reasons if r]
     explanation = f"Mức {TEN_MUC[level]}: {'; '.join(reasons)}." if reasons else f"Mức {TEN_MUC[level]}."
@@ -217,9 +216,12 @@ def template_for(incidents: Iterable[str], reasons: Iterable[str], level: MucNgu
 # ----------------------------------------------------------------------
 # PROMPT
 # ----------------------------------------------------------------------
-def _prompt(kq3: KetQuaBuoc3, level: MucNguyHiem, da_tu_dong: Iterable[str]) -> tuple[str, str]:
+def _prompt(
+    kq3: KetQuaBuoc3, level: MucNguyHiem, da_tu_dong: Iterable[str], incidents: Iterable[str] | None = None
+) -> tuple[str, str]:
+    """incidents: loại sự cố gửi LLM; None = suy từ kq3 (incidents_of)."""
     rule = kq3.ket_qua_buoc2.ket_qua_rule
-    incidents = incidents_of(kq3)
+    incidents = incidents_of(kq3) if incidents is None else list(incidents)
     ctx = {
         "muc_nguy_hiem": level.name,
         # BẢO MẬT: không gửi mã căn hộ và thời điểm cho LLM bên ngoài
@@ -310,16 +312,20 @@ async def llm_advice(
     level: MucNguyHiem,
     timeout_s: float,
     da_tu_dong: Iterable[str] = (),
+    loai_su_co: Iterable[str] | None = None,
 ) -> Advice | None:
     """Gọi LLM. Trả Advice(source="llm") nếu mọi bước hợp lệ, ngược lại None.
     `da_tu_dong`: hành động code ĐÃ tự chạy (LLM chỉ được nói đã thực thi những hành
-    động này). Không ném exception (trừ CancelledError của asyncio)."""
+    động này). `loai_su_co`: mọi loại đã ghi của sự cố (incident_pipeline) — quyết định
+    danh mục hành động LLM được đề xuất; None = suy từ kq3. Không ném exception (trừ
+    CancelledError của asyncio)."""
     if not _llm_dang_bat():
         log.info("Thiếu OPENAI_API_KEY -> dùng template tư vấn")
         return None
 
+    incidents = incidents_of(kq3) if loai_su_co is None else list(loai_su_co)
     try:
-        system, user = _prompt(kq3, level, da_tu_dong)
+        system, user = _prompt(kq3, level, da_tu_dong, incidents)
         # wait_for = giới hạn TỔNG thời gian, gồm cả các lần thử lại của client
         raw = await asyncio.wait_for(_call_llm(system, user), timeout=timeout_s)
     except TimeoutError:
@@ -340,7 +346,7 @@ async def llm_advice(
         log.warning("Đầu ra LLM vi phạm guardrail -> dùng template: %s", bad)
         return None
 
-    allowed = _catalog(level, incidents_of(kq3))
+    allowed = _catalog(level, incidents)
     actions: list[tuple[str, str]] = []
     seen: set[str] = set()
     for act in out.hanh_dong_de_xuat:

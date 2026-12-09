@@ -214,6 +214,11 @@ def kiem_tra_suc_khoe(so_gio: float = 6) -> list[ThongBaoBaoTri]:
     from src.services.sensor_data_second import lay_bo_dem
 
     quan_ly = lay_quan_ly_model()
+    # Học máy chế độ thủ công nên lúc khởi động chưa nạp hồ sơ. BQL gọi kiểm tra là yêu cầu chủ động
+    # (như chay_hoc_may=true ở detect_anomaly.tinh_do_la): chưa có thì nạp, nếu không nhiễu tăng,
+    # nền trôi và vị trí mất hẳn số đo bị bỏ qua mà kết quả vẫn trông như "không có thông báo".
+    if not quan_ly._models:
+        quan_ly.nap_lai_tat_ca()
     goi_theo_vi_tri = {v: g for v in list(quan_ly._models) if (g := quan_ly.lay_goi(v)) is not None}
     engine = tao_engine()
     try:

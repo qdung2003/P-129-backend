@@ -2,7 +2,7 @@
 
 Backend là nơi duy nhất giữ service role key; frontend chỉ dùng publishable key
 cho telemetry. RLS bật trên các bảng su_co/su_co_audit và không mở policy cho anon
-(xem supabase/migrations/001_su_co.sql).
+(xem backend/src/sql/su_co.sql).
 
 Dữ liệu luồng duyệt (mức phát hiện, mức ưu tiên, thời hạn duyệt) nằm trong
 phan_tich["hitl"] và phan_tich["phien_ban"] dùng cho cập nhật có kiểm tra phiên bản
@@ -38,6 +38,12 @@ logger = logging.getLogger("ai20k.incident_store")
 TRANG_THAI_CHO_DUYET = "cho_phe_duyet"
 TRANG_THAI_DA_DUYET = "da_duyet"
 TRANG_THAI_TU_CHOI = "tu_choi"
+# hanh_dong của su_co_audit cho lệnh tự chạy khi sự cố đang chờ được nâng mức / thêm loại
+# (CHECK của su_co_audit nhận giá trị này: backend/src/sql/su_co.sql; DB cũ: su_co_audit_tu_dong_thuc_thi.sql).
+AUDIT_TU_DONG_THUC_THI = "tu_dong_thuc_thi"
+# Mã lỗi 409 khi quyết định không ghi được vì sự cố bị cập nhật liên tục (chưa ghi gì): frontend mở
+# khóa quyết định của tab và cho BQL thử lại, khác 409 "không còn chờ duyệt".
+SU_CO_DANG_CAP_NHAT = "su_co_dang_cap_nhat"
 
 
 class SupabaseStoreError(RuntimeError):
@@ -50,6 +56,11 @@ class SupabaseStoreError(RuntimeError):
 
 
 def _local_path() -> str | None:
+    """Đường dẫn SQLite khi kho sự cố chạy local (chỉ development), None = dùng Supabase.
+
+    Thiếu khóa Supabase cũng rơi vào SQLite, nhưng khi đó không ai đăng nhập được (token phiên ký bằng
+    service role key, api/auth.py): giao diện chỉ dùng được kho local khi bật FORCE_LOCAL_INCIDENT_DB và giữ key.
+    """
     settings = get_settings()
     if settings.app_env == "development" and (settings.force_local_incident_db or not settings.supabase_admin_key):
         return settings.local_incident_db or None
@@ -152,7 +163,7 @@ async def _request(
                 "Supabase từ chối quyền ghi. Kiểm tra SUPABASE_SERVICE_ROLE_KEY và RLS.",
             )
         if response.status_code == 404 and path in {"su_co", "su_co_audit"}:
-            raise SupabaseStoreError(503, "Bảng Supabase chưa tồn tại. Chạy migration 001_su_co.sql.")
+            raise SupabaseStoreError(503, "Bảng Supabase chưa tồn tại. Chạy backend/src/sql/su_co.sql.")
         raise SupabaseStoreError(502, f"Supabase trả HTTP {response.status_code}: {detail}")
 
     if not response.content:
@@ -252,7 +263,8 @@ async def create_from_evidence(
         "phan_tich": phan_tich,
         "de_xuat": _cot_de_xuat(phan_tich),
     }
-    # Lệnh tự chạy ở mức Khẩn cấp ghi luôn vào audit lúc tạo (bảng audit chỉ nhận 3 loại hành động).
+    # Lệnh tự chạy ở mức Khẩn cấp lúc mở sự cố ghi luôn vào audit tao_su_co; lệnh tự chạy về sau
+    # (nâng mức / thêm loại) ghi audit riêng qua ghi_lenh_tu_dong.
     audit = {"trang_thai": TRANG_THAI_CHO_DUYET}
     if phan_tich.get("hanh_dong_tu_dong"):
         audit["hanh_dong_tu_dong"] = phan_tich["hanh_dong_tu_dong"]
@@ -268,6 +280,26 @@ async def create_from_evidence(
     return _row_to_incident(saved)
 
 
+async def ghi_lenh_tu_dong(
+    su_co_id: int, lenh: list[dict[str, Any]], nguyen_nhan: str, actor: str = "he_thong"
+) -> None:
+    """Audit cho lệnh tự chạy ở mức Khẩn cấp khi sự cố đang chờ được nâng mức hoặc thêm loại.
+
+    Lệnh đã nằm trong phan_tich.hanh_dong_tu_dong (update_pending); dòng audit này giữ dấu vết bất
+    biến cho lệnh chạy không qua BQL. nguyen_nhan: "nang_muc" | "them_loai_su_co". Lỗi chỉ log.
+    """
+    if not lenh:
+        return
+    du_lieu = {"nguyen_nhan": nguyen_nhan, "hanh_dong_tu_dong": lenh}
+    if path := _local_path():
+        try:
+            await _local_call(local_incidents.ghi_audit, path, su_co_id, AUDIT_TU_DONG_THUC_THI, actor, du_lieu)
+        except SupabaseStoreError as exc:
+            logger.warning("Không ghi được audit cho su_co %s: %s", su_co_id, exc.detail)
+        return
+    await _audit(su_co_id, AUDIT_TU_DONG_THUC_THI, actor, du_lieu)
+
+
 async def get_incident(su_kien_id: int) -> dict[str, Any] | None:
     if path := _local_path():
         row = await _local_call(local_incidents.get, path, su_kien_id)
@@ -275,6 +307,16 @@ async def get_incident(su_kien_id: int) -> dict[str, Any] | None:
 
     data = await _request("GET", "su_co", params={"select": "*", "id": f"eq.{su_kien_id}", "limit": "1"})
     return _row_to_incident(data[0]) if data else None
+
+
+async def get_history_item(su_kien_id: int) -> dict[str, Any] | None:
+    """Một sự cố kèm quyết định duyệt (cùng dạng list_history), hoặc None nếu không có."""
+    if path := _local_path():
+        row = await _local_call(local_incidents.get, path, su_kien_id)
+        return _row_to_history(row) if row else None
+
+    data = await _request("GET", "su_co", params={"select": "*", "id": f"eq.{su_kien_id}", "limit": "1"})
+    return _row_to_history(data[0]) if data else None
 
 
 async def pending_for_apartment(can_ho: str) -> dict[str, Any] | None:
@@ -332,8 +374,16 @@ async def update_pending(
     return _row_to_incident(updated[0]) if updated else None
 
 
-async def list_pending(limit: int = 50, *, can_ho: str | None = None) -> list[dict[str, Any]]:
-    """Sự cố chờ duyệt, mới nhất trước; `can_ho` giới hạn vào một căn (cư dân)."""
+def _loc_vi_tri(can_ho: str | tuple[str, ...]) -> str:
+    """Bộ lọc PostgREST cột can_ho: một vị trí (eq) hoặc nhiều vị trí (in, mỗi giá trị trong ngoặc kép)."""
+    if isinstance(can_ho, str):
+        return f"eq.{can_ho}"
+    cac_gia_tri = ",".join('"' + vi_tri.replace("\\", "\\\\").replace('"', '\\"') + '"' for vi_tri in can_ho)
+    return f"in.({cac_gia_tri})"
+
+
+async def list_pending(limit: int = 50, *, can_ho: str | tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+    """Sự cố chờ duyệt, mới nhất trước; `can_ho` giới hạn vào một hoặc vài vị trí (cư dân: căn mình + hành lang)."""
     if path := _local_path():
         rows = await _local_call(
             local_incidents.list_incidents, path, apartment=can_ho, status=TRANG_THAI_CHO_DUYET, limit=limit
@@ -347,14 +397,38 @@ async def list_pending(limit: int = 50, *, can_ho: str | None = None) -> list[di
         "limit": str(limit),
     }
     if can_ho:
-        params["can_ho"] = f"eq.{can_ho}"
+        params["can_ho"] = _loc_vi_tri(can_ho)
+    data = await _request("GET", "su_co", params=params)
+    return [_row_to_incident(row) for row in data or []]
+
+
+async def list_overdue(now: datetime, limit: int = 200) -> list[dict[str, Any]]:
+    """Sự cố chờ duyệt đã tới hạn duyệt (phan_tich.hitl.han_duyet_luc <= now), cũ nhất trước.
+
+    Lọc ngay trong truy vấn: sự cố đã xử lý quá hạn mà BQL chưa quyết định vẫn chờ duyệt nhưng
+    han_duyet_luc về None (hoặc sang hạn mới) nên không còn khớp, không chiếm chỗ của sự cố khác.
+    So sánh chuỗi ISO là đúng vì mọi han_duyet_luc ghi cùng một dạng (UTC, micro giây,
+    incident_pipeline._iso).
+    """
+    han = now.astimezone(UTC).isoformat(timespec="microseconds")
+    if path := _local_path():
+        rows = await _local_call(local_incidents.list_overdue, path, han, limit)
+        return [_row_to_incident(row) for row in rows]
+
+    params = {
+        "select": "*",
+        "trang_thai": f"eq.{TRANG_THAI_CHO_DUYET}",
+        "phan_tich->hitl->>han_duyet_luc": f"lte.{han}",
+        "order": "id.asc",
+        "limit": str(limit),
+    }
     data = await _request("GET", "su_co", params=params)
     return [_row_to_incident(row) for row in data or []]
 
 
 async def list_history(
     *,
-    can_ho: str | None = None,
+    can_ho: str | tuple[str, ...] | None = None,
     trang_thai: str | None = None,
     tu: datetime | None = None,
     den: datetime | None = None,
@@ -380,7 +454,7 @@ async def list_history(
         "limit": str(limit),
     }
     if can_ho:
-        params["can_ho"] = f"eq.{can_ho}"
+        params["can_ho"] = _loc_vi_tri(can_ho)
     if trang_thai:
         params["trang_thai"] = f"eq.{trang_thai}"
     if reconciliation_ids is not None:
@@ -407,8 +481,27 @@ async def latest_telemetry(
     # Số đo MQTT vừa nhận nằm trong RAM; chưa có (vd. backend vừa khởi động hoặc không bật MQTT)
     # thì đọc sensor_data_second trên Supabase — bảng này ghi theo khung 20 phút nên có thể trễ.
     trong_ram = so_do_gan_nhat.moi_nhat(apartment, limit, prefix=prefix)
-    if trong_ram:
+    if apartment is not None:
+        return trong_ram or await _doc_so_do_db(apartment, limit, prefix)
+
+    # Mỗi vị trí một bản tin: vị trí chưa có trong RAM (vd mất kết nối từ trước khi khởi động lại)
+    # lấy bản cuối trong DB, để BQL vẫn thấy số đo cuối và lúc mất kết nối thay vì ô trống.
+    co_trong_ram = {dong["can_ho"] for dong in trong_ram}
+    thieu = {str(v) for v in sensor_data_second.vi_tri_can_doc(None, prefix)} - co_trong_ram
+    if not thieu:
         return trong_ram
+    try:
+        tu_db = await _doc_so_do_db(None, limit, prefix)
+    except SupabaseStoreError as exc:
+        if not trong_ram:
+            raise
+        logger.warning("Không đọc được số đo cuối của %s: %s", sorted(thieu), exc.detail)
+        return trong_ram
+    # RAM luôn mới hơn: vị trí trong DB nhưng thiếu trong RAM là vị trí đã ngừng gửi trước đó.
+    return (trong_ram + [dong for dong in tu_db if dong["can_ho"] in thieu])[:limit]
+
+
+async def _doc_so_do_db(apartment: str | None, limit: int, prefix: str | None) -> list[dict[str, Any]]:
     if not get_settings().db_host:
         raise SupabaseStoreError(503, "Thiếu DB_HOST để đọc sensor_data_second trên Supabase.")
     try:
@@ -500,7 +593,8 @@ async def decide(
         if updated:
             await _audit(su_kien_id, action, actor, audit)
             return _row_to_decision(updated[0])
-    raise SupabaseStoreError(409, "Sự cố đang được cập nhật liên tục. Tải lại rồi thử lại.")
+    # Cả 3 lần PATCH đều không khớp phiên bản → chưa ghi gì.
+    raise SupabaseStoreError(409, SU_CO_DANG_CAP_NHAT)
 
 
 def _require_pending(row: dict | None) -> dict:

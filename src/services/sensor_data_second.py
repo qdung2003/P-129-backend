@@ -7,18 +7,25 @@ bản tin của một vị trí (đủ 4 cảm biến) → 1 phần tử, cùng 
     apartment_id[i]  temp_c[i]  smoke_ppm[i]  gas_lel[i]  water_cm[i]  created_at[i]
 
 Worker thức dậy ở các mốc tròn T (20 phút: :00, :20, :40 theo đồng hồ):
-- khung vừa xong [T-20, T) chưa đủ (phút đầu khung không có số đo) → bỏ qua cả lần;
+- khung vừa xong [T-20, T) không có số đo nào → bỏ qua cả lần;
 - THÊM vào DB mọi số đo chưa gửi có created_at < T (một câu INSERT unnest(6 mảng)); dòng trùng
   (apartment_id, created_at) bị bỏ qua, nên gửi lại một lô đã lưu không sinh dòng trùng;
 - XÓA khỏi 6 mảng các số đo đã gửi có created_at < T-20: khung vừa gửi còn giữ thêm 20 phút.
-Ví dụ bắt đầu 5:05: 5:20 không làm gì; 5:40 thêm 5:05-5:40, xóa 5:05-5:20;
+Ví dụ bắt đầu 5:05: 5:20 thêm 5:05-5:20; 5:40 thêm 5:20-5:40, xóa 5:05-5:20;
 6:00 thêm 5:40-6:00, xóa 5:20-5:40; ...
+Trước 09/12/2026 điều kiện bỏ qua là "phút đầu khung không có số đo" (giống lỗi cron đã sửa ngày
+08/12): đợt demo ngắn (vd 10:05-10:15 rồi nghỉ) không rơi vào phút đầu khung nào, nên số đo nằm
+trong RAM tới khi tắt server và mất nếu server dừng đột ngột.
 received_at do Postgres điền bằng now() lúc nhận lô (backend không gửi giá trị này).
 INSERT lỗi → số đo trở lại phần chưa gửi, mốc sau gửi lại. Tắt server → gửi nốt mọi số đo chưa gửi.
 Kết nối: settings.sensor_database_url (biến DB_*).
 
 Đọc lại: doc_so_do_gan_nhat() trả dòng cùng dạng so_do_gan_nhat.moi_nhat — dùng khi RAM chưa
 có số đo (incident_store.latest_telemetry). Khóa chính (apartment_id, created_at) làm index.
+Khởi động lại: dung_lai_bo_dem() nạp GIAY_DUNG_LAI giây số đo gần nhất của bảng vào 6 mảng (đoạn
+đã gửi, không gửi lại) để T1/T2/T3 không phải tích lũy lại từ đầu. Số đo chưa kịp ghi khi server
+dừng đột ngột (từ mốc tròn gần nhất, tối đa 20 phút; lâu hơn nếu DB đang lỗi) không có trong bảng
+nên không dựng lại được.
 """
 
 from __future__ import annotations
@@ -50,6 +57,9 @@ VI_TRI_HOP_LE: dict[str, int] = {str(i): i for i in range(5)}
 CUA_SO_GIAY = 1200  # khung tròn 20 phút, chạy ở các mốc :00, :20, :40
 # Bộ nhớ bình thường giữ 20-40 phút; giới hạn khi DB lỗi lâu: 5 vị trí × 7200 giây ≈ 2 giờ
 SO_PHAN_TU_TOI_DA = 36_000
+# Khởi động: đọc lại 30 phút số đo gần nhất. Phải phủ thời gian giữ mức khi mất đầu dò
+# (noi_tiep_dot_canh_bao_toi_da_giay, 600 giây) cộng dòng T1/T2 dài nhất (nước Thấp: 300 + 4 số đo).
+GIAY_DUNG_LAI = 30 * 60
 
 
 class Mang(NamedTuple):
@@ -93,6 +103,12 @@ _COT_DOC = (
 _SQL_DOC_1_VI_TRI = text(f"SELECT {_COT_DOC} ORDER BY created_at DESC LIMIT :so_dong")
 # Nhiều vị trí: bản tin mới nhất của mỗi vị trí.
 _SQL_DOC_MOI_VI_TRI = text(f"SELECT DISTINCT ON (apartment_id) {_COT_DOC} ORDER BY apartment_id, created_at DESC")
+# Khởi động: mọi bản tin từ :tu, giữ tên cột của 6 mảng. Điều kiện apartment_id = ANY(...) để dùng
+# được khóa chính (apartment_id, created_at) làm index.
+_SQL_DOC_DUNG_LAI = text(
+    "SELECT apartment_id, temp_c, smoke_ppm, gas_lel, water_cm, created_at FROM sensor_data_second "
+    "WHERE apartment_id = ANY(CAST(:vi_tri AS smallint[])) AND created_at >= :tu ORDER BY created_at"
+)
 
 
 def _doc_thoi_gian(value: Any) -> datetime:
@@ -155,6 +171,18 @@ class BoDemSensorDataSecond:
         with self._lock:
             for ten in TEN_MANG:
                 getattr(self, ten).extend(getattr(mang, ten))
+            self._cat_bot()
+
+    def nap_da_gui(self, mang: Mang) -> None:
+        """Khởi động lại: chèn số đo đọc từ sensor_data_second vào cuối đoạn ĐÃ gửi. Chúng không
+        được gửi lại, và mốc tròn sau xóa chúng như mọi số đo đã gửi (created_at < T-20)."""
+        if len({len(m) for m in mang}) > 1:
+            raise ValueError("6 mảng phải cùng độ dài")
+        with self._lock:
+            p = self._so_da_gui
+            for ten in TEN_MANG:
+                getattr(self, ten)[p:p] = getattr(mang, ten)
+            self._so_da_gui = p + len(mang.created_at)
             self._cat_bot()
 
     def co_so_do_trong(self, tu: datetime, den: datetime) -> bool:
@@ -296,6 +324,35 @@ def doc_so_do_gan_nhat(can_ho: str | None, limit: int, *, prefix: str | None = N
     return [_dong_telemetry(r) for r in moi_truoc[:limit]]
 
 
+def doc_de_dung_lai(tu: datetime) -> Mang:
+    """Bản tin có created_at >= tu của mọi vị trí 0-4 trong sensor_data_second, cũ trước mới sau,
+    dưới dạng 6 mảng (đầu dò hỏng = None). Lỗi DB ném SQLAlchemyError cho người gọi."""
+    with _lay_engine().connect() as conn:
+        rows = conn.execute(_SQL_DOC_DUNG_LAI, {"vi_tri": list(VI_TRI_HOP_LE.values()), "tu": tu}).all()
+    return Mang(
+        apartment_id=[r.apartment_id for r in rows],
+        temp_c=[r.temp_c for r in rows],
+        smoke_ppm=[r.smoke_ppm for r in rows],
+        gas_lel=[r.gas_lel for r in rows],
+        water_cm=[r.water_cm for r in rows],
+        created_at=[r.created_at.astimezone(UTC) for r in rows],
+    )
+
+
+def dung_lai_bo_dem(
+    bo_dem: BoDemSensorDataSecond,
+    now: datetime | None = None,
+    giay: int = GIAY_DUNG_LAI,
+    doc: Callable[[datetime], Mang] = doc_de_dung_lai,
+) -> int:
+    """Khởi động lại: nạp số đo `giay` giây gần nhất (theo đồng hồ backend) từ sensor_data_second vào
+    đoạn đã gửi của 6 mảng. Trả số bản tin đã nạp. Server tắt lâu hơn `giay` thì không nạp gì: số đo
+    cũ hơn thế không còn dùng được cho T1/T2/T3 (mất liên tục, quá thời gian giữ mức)."""
+    mang = doc((now or datetime.now(UTC)) - timedelta(seconds=giay))
+    bo_dem.nap_da_gui(mang)
+    return len(mang.created_at)
+
+
 def ghi_xuong_db(mang: Mang) -> None:
     """Một câu INSERT cho cả lô; mỗi mảng là một tham số (tên tham số = tên cột)."""
     with _lay_engine().begin() as conn:
@@ -322,11 +379,11 @@ def xu_ly_moc(
 ) -> tuple[int, int] | None:
     """Việc ở một mốc tròn T = moc_chay. Trả (số bản tin đã thêm vào DB, số đã xóa khỏi bộ đệm).
 
-    Khung [T - cua_so, T) chưa đủ (phút đầu khung không có số đo) → bỏ qua cả lần, trả None.
+    Khung [T - cua_so, T) không có số đo nào → bỏ qua cả lần, trả None.
     INSERT lỗi → số đo trở lại đoạn chưa gửi, không xóa gì, ném lỗi.
     """
     dau_khung = moc_chay - timedelta(seconds=cua_so_giay)
-    if not bo_dem.co_so_do_trong(dau_khung, dau_khung + timedelta(minutes=1)):
+    if not bo_dem.co_so_do_trong(dau_khung, moc_chay):
         return None
     so_them = _gui(bo_dem, moc_chay, ghi)
     return so_them, bo_dem.xoa_da_gui(dau_khung)
@@ -335,6 +392,13 @@ def xu_ly_moc(
 def gui_het(bo_dem: BoDemSensorDataSecond, ghi: Callable[[Mang], None] = ghi_xuong_db) -> int:
     """Tắt server: gửi nốt mọi số đo chưa gửi, không xét khung."""
     return _gui(bo_dem, datetime.max.replace(tzinfo=UTC), ghi)
+
+
+def mo_ta_loi_db(exc: BaseException) -> str:
+    """Một dòng mô tả lỗi để log: tên lỗi + dòng đầu thông báo gốc (cắt 200 ký tự). Không kèm tham số
+    câu lệnh (mảng dài, có thể lộ dữ liệu)."""
+    dong = str(getattr(exc, "orig", exc)).splitlines()
+    return f"{type(exc).__name__}: {dong[0][:200]}" if dong else type(exc).__name__
 
 
 def moc_tron_ke_tiep(now: datetime, cua_so_giay: int = CUA_SO_GIAY) -> datetime:
@@ -365,15 +429,15 @@ async def chay_worker_luu(
                 # Dùng mốc đã hẹn (không dùng giờ thức dậy) để khung luôn tròn dù worker thức trễ.
                 kq = await asyncio.to_thread(xu_ly_moc, bo_dem, moc_chay, cua_so_giay, ghi)
                 if kq is None:
-                    log.info("Mốc %s: khung vừa qua chưa đủ, bỏ qua", moc_chay.isoformat())
+                    log.info("Mốc %s: khung vừa qua không có số đo, bỏ qua", moc_chay.isoformat())
                 elif any(kq):
                     log.info(
                         "Mốc %s: thêm %d số đo vào sensor_data_second, xóa %d khỏi bộ nhớ", moc_chay.isoformat(), *kq
                     )
             loi_truoc = None
         except Exception as exc:
-            # Chỉ log khi lỗi đổi; không log tham số (mảng dài, có thể lộ dữ liệu).
-            loi = f"{type(exc).__name__}: {str(getattr(exc, 'orig', exc)).splitlines()[0][:200]}"
+            # Chỉ log khi lỗi đổi.
+            loi = mo_ta_loi_db(exc)
             if loi != loi_truoc:
                 log.warning("Không ghi được sensor_data_second, giữ lại trong bộ nhớ: %s", loi)
                 loi_truoc = loi

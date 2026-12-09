@@ -5,19 +5,6 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StringConstraints
 
 
-class CanhBaoRequest(BaseModel):
-    """Payload do lớp phát hiện (MQTT/simulator) gửi khi vượt ngưỡng."""
-
-    can_ho: str = Field(..., min_length=1, max_length=32)
-    thoi_gian: str = Field(..., min_length=1)
-    nhiet_do: float | None = None
-    khoi: float | None = None
-    gas: float | None = None
-    nuoc: float | None = None
-    trang_thai: Literal["canh_bao"] = "canh_bao"
-    ly_do: str = Field(default="Nhiệt độ và khói cùng vượt ngưỡng demo.", min_length=1)
-
-
 class Evidence(BaseModel):
     can_ho: str
     thoi_gian: str
@@ -26,7 +13,7 @@ class Evidence(BaseModel):
     gas: float | None = None
     nuoc: float | None = None
     # Mức 0-4 của từng cảm biến theo bảng T1/T2/T3: _threshold = T1 + T3 (giá trị),
-    # _speed = T2 + T3 (tốc độ tăng). None: mẫu không có nhãn (vd sự cố cũ, tạo thủ công).
+    # _speed = T2 + T3 (tốc độ tăng). None: mẫu không có nhãn (vd sự cố cũ).
     nhiet_do_threshold: int | None = None
     nhiet_do_speed: int | None = None
     khoi_threshold: int | None = None

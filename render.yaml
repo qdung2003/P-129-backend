@@ -43,7 +43,7 @@ services:
       # Vd: ^https://p129-sentineliot-[a-z0-9-]+\.vercel\.app$
       - key: CORS_ORIGIN_REGEX
         sync: false
-      # Cần cho /api/v1/chat (agent) và LLM phân tích/tư vấn sự cố.
+      # Cần cho LLM phân tích/tư vấn sự cố (/api/v1/chat chỉ nhận lượt gọi trong máy backend).
       - key: OPENAI_API_KEY
         sync: false
       # Backend ghi sự cố/quyết định trực tiếp vào Supabase.

@@ -294,6 +294,10 @@ class MQTTListenerService:
         """Publish thông điệp cảnh báo bất thường ra MQTT topic."""
         if not self._client or not self._connected:
             return
+        if not can_ho:
+            # Bản tin lỗi không đọc được vị trí: không có topic building/<vị trí>/alerts nào để gửi.
+            log.warning("Bỏ gửi cảnh báo MQTT: bản tin không có mã vị trí")
+            return
         topic = f"{self.alert_prefix}/{can_ho}/alerts"
         try:
             msg = json.dumps(alert_payload, ensure_ascii=False)
@@ -359,7 +363,7 @@ class MQTTListenerService:
                 ket_qua.get("cac_cam_bien_vuot_nguong") or ket_qua.get("thong_bao"),
             )
             # Tự động gửi cảnh báo qua MQTT
-            self.publish_alert(ket_qua.get("can_ho", "UNKNOWN"), ket_qua)
+            self.publish_alert(ket_qua.get("can_ho") or "", ket_qua)
         else:
             log.debug("[AN TOÀN] Căn hộ %s dữ liệu bình thường", ket_qua.get("can_ho"))
 

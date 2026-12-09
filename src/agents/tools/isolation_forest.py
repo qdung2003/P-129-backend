@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -82,6 +83,21 @@ def mo_ta_do_la(kq: KetQuaIsolationForest) -> str | None:
         f"So với {kq.so_ngay_ho_so:g} ngày đã học của vị trí {kq.can_ho} lúc {kq.gio} giờ: "
         f"{tung_cam_bien}. Tổ hợp 4 cảm biến lạ hơn {kq.phan_tram_la:.1f}% các phút đã học."
     )
+
+
+# Phần đầu câu của mo_ta_do_la, chứa mã vị trí và giờ. Đổi định dạng câu ở trên thì sửa cả mẫu này.
+_DAU_CAU_DO_LA = re.compile(r"So với (?P<so_ngay>\S+) ngày đã học của vị trí .+? lúc \d{1,2} giờ: ")
+
+
+def do_la_cho_llm(do_la: str | None) -> str | None:
+    """Câu độ lạ (mo_ta_do_la) để gửi LLM bên ngoài: bỏ mã vị trí và giờ, như llm_advisor không gửi
+    mã căn hộ hay thời điểm. Câu không đúng định dạng thì trả None (không gửi), không gửi nguyên văn."""
+    if not do_la:
+        return None
+    dau = _DAU_CAU_DO_LA.match(do_la)
+    if dau is None:
+        return None
+    return f"So với {dau['so_ngay']} ngày đã học của chính vị trí này, cùng khung giờ: {do_la[dau.end() :]}"
 
 
 def _doc_thoi_gian(timestamp: str) -> datetime:

@@ -2,7 +2,9 @@
 --    pk_sensor_data_minute).
 
 -- Moi ngay luc 00:00 gio Viet Nam, theo NGAY TRON (gio Viet Nam). T = 00:00 hom nay:
--- 1. Hom qua [T - 1 ngay, T) chua du (phut 00:00 hom qua khong co so do) thi bo qua ca lan nay.
+-- 1. Hom qua [T - 1 ngay, T) khong co so do nao thi bo qua ca lan nay (khong them, khong xoa).
+--    Truoc 08/12/2026 dieu kien la "phut 00:00 hom qua khong co so do": may demo khong chay luc nua
+--    dem nen dem nao cung bo qua, sensor_data_second khong duoc xoa, sensor_data_minute khong duoc them.
 -- 2. THEM vao sensor_data_minute: gop theo phut cua tung vi tri (apartment_id) moi so do co
 --    created_at < T ma phut do chua co trong sensor_data_minute (ON CONFLICT theo khoa chinh):
 --    moi cam bien: min, max, avg, std, samples = count(cot). Ham gop bo qua NULL (dau do hong),
@@ -11,8 +13,9 @@
 --    created_at -> minute_created + date_created;
 --    received_at muon nhat trong phut -> minute_received + date_received.
 -- 3. XOA khoi sensor_data_second so do co created_at < T - 1 ngay: hom qua da them, con giu them 1 ngay.
--- Vi du bat dau le ngay 15: 00:00 ngay 16 bo qua; 00:00 ngay 17 them ngay 15, 16 va xoa ngay 15;
--- 00:00 ngay 18 them ngay 17 va xoa ngay 16; ...
+-- Vi du bat dau ngay 15 luc 10:00: 00:00 ngay 16 them ngay 15 (tu 10:00), chua xoa gi; 00:00 ngay 17
+-- them ngay 16 va xoa ngay 15; 00:00 ngay 18 them ngay 17 va xoa ngay 16; ...
+-- Ngay 16 khong co so do (demo nghi): 00:00 ngay 17 bo qua; 00:00 ngay 18 them ngay 17, xoa ngay 15 va 16.
 -- Ham cu nhan p_now TIMESTAMP: phai DROP, neu khong se co 2 ham cung ten va cron goi bi loi.
 DROP FUNCTION IF EXISTS public.sensor_data_gop_phut(TIMESTAMP);
 
@@ -31,8 +34,8 @@ DECLARE
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM public.sensor_data_second
                    WHERE  created_at >= v_hom_qua
-                     AND  created_at <  v_hom_qua + INTERVAL '1 minute') THEN
-        RETURN 'hom qua chua du so do, bo qua lan nay';
+                     AND  created_at <  v_t) THEN
+        RETURN 'hom qua khong co so do, bo qua lan nay';
     END IF;
 
     WITH so_do AS (

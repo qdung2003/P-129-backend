@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import time
 from typing import Annotated
@@ -12,6 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, SecretStr, StringConstraints
 
 from src.config import get_settings
+from src.models.schemas import VI_TRI_HANH_LANG
 
 router = APIRouter()
 
@@ -124,6 +126,25 @@ async def require_bql(user: Annotated[CurrentUser, Depends(require_user)]) -> st
     return user.username
 
 
+def require_internal_call(request: Request) -> None:
+    """Dependency cho route chỉ dùng trong project (test, script chạy trên cùng máy backend).
+
+    Chỉ nhận kết nối từ loopback (127.0.0.1, ::1); mọi nơi khác nhận 403. Địa chỉ lấy từ kết nối
+    (request.client), không từ header client tự khai: uvicorn chỉ thay nó theo X-Forwarded-For khi
+    kết nối tới từ proxy tin cậy (mặc định chỉ 127.0.0.1), nên người ngoài không giả được. Trên
+    Render, request đi qua proxy của Render (không phải loopback) nên luôn bị chặn.
+    """
+    host = request.client.host if request.client else ""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address is None or not address.is_loopback:
+        raise HTTPException(403, detail="internal_call_only")
+
+
 def scope_apartment(user: CurrentUser, requested: str | None) -> str | None:
     """Căn hộ được phép đọc: BQL đọc căn yêu cầu (None = mọi căn); cư dân chỉ căn của mình."""
     apartment = requested.strip().upper() if requested is not None else None
@@ -138,6 +159,21 @@ def scope_apartment(user: CurrentUser, requested: str | None) -> str | None:
         raise HTTPException(403, detail="apartment_access_denied")
 
     return user.apartment
+
+
+def scope_incident_positions(user: CurrentUser, requested: str | None) -> str | tuple[str, ...] | None:
+    """Vị trí được xem sự cố: như scope_apartment, nhưng cư dân xem thêm sự cố ở hành lang chung.
+
+    Sự cố ở hành lang (vị trí 0) ảnh hưởng lối đi của mọi căn nên cư dân cũng phải nhận cảnh báo (chỉ xem; duyệt
+    vẫn cần require_bql). Cư dân không chỉ định vị trí → căn của mình và hành lang. Số đo của hành
+    lang (scope_apartment) vẫn chỉ BQL đọc.
+    """
+    if user.role == ROLE_BQL:
+        return scope_apartment(user, requested)
+    if requested is not None and requested.strip().upper() == VI_TRI_HANH_LANG:
+        return VI_TRI_HANH_LANG
+    own = scope_apartment(user, requested)
+    return own if requested is not None else (own, VI_TRI_HANH_LANG)
 
 
 @router.get("/auth/me", response_model=CurrentUser)
@@ -198,7 +234,7 @@ async def login_by_username(request: Request, response: Response) -> LoginTokens
         raise HTTPException(400, detail="invalid_credentials")
 
     # Mật khẩu do Supabase Auth kiểm (băm + giới hạn tần suất phía Supabase) —
-    # backend KHÔNG đọc/so sánh mật khẩu từ bảng nào. Luồng theo migration 003:
+    # backend KHÔNG đọc/so sánh mật khẩu từ bảng nào. Luồng (backend/src/sql/users.sql):
     # username → email (RPC chỉ service_role gọi được) → password grant → hồ sơ.
     login_name = credentials.username.lower()
     try:
@@ -236,7 +272,7 @@ async def login_by_username(request: Request, response: Response) -> LoginTokens
     role = str(profile.get("role") or "").strip().lower()
     apartment = str(profile.get("apartment") or "").strip().upper()
 
-    # Chỉ cấp phiên cho hồ sơ hợp lệ đã liên kết Supabase Auth (migration 002).
+    # Chỉ cấp phiên cho hồ sơ hợp lệ đã liên kết Supabase Auth (cột users.auth_user_id).
     _kiem_tra_ho_so(username, role, apartment)
 
     token = _encode_session(username, role, apartment, _signing_key())
@@ -245,7 +281,7 @@ async def login_by_username(request: Request, response: Response) -> LoginTokens
 
 
 async def _lookup_profile(client: httpx.AsyncClient, auth_user_id: str) -> dict:
-    """Hồ sơ public.users đã được quản trị viên liên kết qua auth_user_id (migration 002).
+    """Hồ sơ public.users đã được quản trị viên liên kết qua auth_user_id (backend/src/sql/users.sql).
 
     Trả {} khi không có hoặc có nhiều hơn một hồ sơ cho cùng tài khoản.
     """

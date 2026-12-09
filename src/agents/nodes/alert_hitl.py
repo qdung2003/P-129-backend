@@ -34,12 +34,14 @@ from src.agents.state import AgentState
 from src.agents.tools.action_policy import auto_actions, can_auto, is_known
 from src.agents.tools.hitl_registry import lay_hitl_registry
 from src.agents.tools.llm_advisor import (
+    TEN_MUC,
     TIMEOUT_EMERGENCY,
     TIMEOUT_HIGH,
     Advice,
     advise,
     incidents_of,
     llm_advice,
+    mo_ta_ly_do,
     template_advice,
 )
 from src.agents.tools.notification_stub import gui_thong_bao
@@ -52,14 +54,14 @@ HAN_PHE_DUYET_GIAY = 60  # 1 phút (mô phỏng tua nhanh gấp 4 lần); timeou
 
 def _tao_noi_dung_thong_bao(ket_qua_buoc3: KetQuaBuoc3) -> str:
     """Soạn nội dung thông báo dạng text đơn giản. Tách hàm riêng để
-    dễ test nội dung mà không cần chạy cả node."""
-    ly_do = ", ".join(ket_qua_buoc3.ket_qua_buoc2.ket_qua_rule.ly_do_rule) or "không có"
-    to_hop = ", ".join(ket_qua_buoc3.ket_qua_tuong_quan.to_hop_nguy_hiem_phat_hien) or "không có"
-    return (
-        f"[{ket_qua_buoc3.muc_cuoi.name}] Căn hộ {ket_qua_buoc3.can_ho} "
-        f"lúc {ket_qua_buoc3.thoi_gian}. Lý do rule: {ly_do}. "
-        f"Tổ hợp tương quan: {to_hop}."
-    )
+    dễ test nội dung mà không cần chạy cả node.
+
+    Mức và lý do viết cho người đọc (llm_advisor.TEN_MUC, mo_ta_ly_do), vd "[Trung bình] … Lý do: khói
+    51 ppm (giá trị: Trung bình).", không dùng mã ly_do_rule. Tổ hợp tương quan chỉ ghi khi có."""
+    ly_do = "; ".join(mo_ta_ly_do(ket_qua_buoc3.ket_qua_buoc2.ket_qua_rule)) or "không có"
+    noi_dung = f"[{TEN_MUC[ket_qua_buoc3.muc_cuoi]}] Căn hộ {ket_qua_buoc3.can_ho} lúc {ket_qua_buoc3.thoi_gian}. Lý do: {ly_do}."
+    to_hop = ket_qua_buoc3.ket_qua_tuong_quan.to_hop_nguy_hiem_phat_hien
+    return f"{noi_dung} Tổ hợp tương quan: {', '.join(to_hop)}." if to_hop else noi_dung
 
 
 def _format_guide(guide: list[str]) -> str:

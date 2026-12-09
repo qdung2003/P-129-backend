@@ -64,6 +64,12 @@ def _audit(db: sqlite3.Connection, incident_id: int, action: str, actor: str, pa
     )
 
 
+def ghi_audit(path: str, incident_id: int, action: str, actor: str, payload: dict) -> None:
+    """Một dòng audit không đi kèm thay đổi su_co (vd lệnh tự chạy khi sự cố đang chờ được nâng mức)."""
+    with _connect(path) as db:
+        _audit(db, incident_id, action, actor, payload)
+
+
 def create(path: str, row: dict, actor: str, audit: dict | None = None) -> dict:
     with _connect(path) as db:
         insert = db.execute(
@@ -91,21 +97,25 @@ def get(path: str, incident_id: int) -> dict | None:
 def list_incidents(
     path: str,
     *,
-    apartment: str | None = None,
+    apartment: str | tuple[str, ...] | None = None,
     status: str | None = None,
     start: datetime | None = None,
     end: datetime | None = None,
     limit: int,
     reconciliation_ids: tuple[int, ...] | None = None,
 ) -> list[dict]:
+    """`apartment` là một vị trí hoặc vài vị trí (cư dân: căn mình + hành lang chung)."""
     filters = [
-        ("can_ho = ?", apartment),
+        ("can_ho = ?", apartment if isinstance(apartment, str) else None),
         ("trang_thai = ?", status),
         ("quyet_dinh_luc >= ?", start.astimezone(UTC).isoformat(timespec="microseconds") if start else None),
         ("quyet_dinh_luc <= ?", end.astimezone(UTC).isoformat(timespec="microseconds") if end else None),
     ]
     clauses = [clause for clause, value in filters if value is not None]
     params = [value for _, value in filters if value is not None]
+    if isinstance(apartment, tuple) and apartment:
+        clauses.append(f"can_ho in ({', '.join('?' for _ in apartment)})")
+        params.extend(apartment)
     if reconciliation_ids is not None:
         missing_result = "trang_thai = 'da_duyet' and ket_qua_thuc_thi is null"
         if reconciliation_ids:
@@ -117,6 +127,17 @@ def list_incidents(
     where = " and ".join(clauses) or "1=1"
     with _connect(path) as db:
         rows = db.execute(f"select * from su_co where {where} order by id desc limit ?", (*params, limit))
+        return [_serialize(row) for row in rows]
+
+
+def list_overdue(path: str, deadline: str, limit: int) -> list[dict]:
+    """Sự cố chờ duyệt có phan_tich.hitl.han_duyet_luc <= deadline (chuỗi ISO cùng dạng), cũ nhất trước."""
+    with _connect(path) as db:
+        rows = db.execute(
+            "select * from su_co where trang_thai = 'cho_phe_duyet'"
+            " and json_extract(phan_tich, '$.hitl.han_duyet_luc') <= ? order by id limit ?",
+            (deadline, limit),
+        )
         return [_serialize(row) for row in rows]
 
 

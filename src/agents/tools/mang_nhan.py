@@ -23,7 +23,7 @@ Thêm và xóa định kỳ như 6 mảng số đo (sensor_data_second.py). Work
 - XÓA khỏi 10 mảng các phần tử đã gửi có created_at < T - 20 phút (bộ nhớ giữ 20-40 phút).
 received_at do Postgres điền bằng now() lúc nhận lô. INSERT lỗi → phần tử trở lại phần chưa gửi,
 mốc sau gửi lại, không xóa gì. Tắt server → gửi nốt mọi phần tử chưa gửi (trước worker số đo, vì dùng chung kết nối). Khác 6 mảng số đo: không
-có khung "phút đầu thiếu số đo" để bỏ qua, vì phần tử chỉ có khi có sự cố.
+bỏ qua mốc khi khung trống, vì phần tử chỉ có khi có sự cố.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from src.services.sensor_data_second import (
     SO_PHAN_TU_TOI_DA,
     VI_TRI_HOP_LE,
     lay_engine,
+    mo_ta_loi_db,
     moc_tron_ke_tiep,
 )
 
@@ -271,8 +272,9 @@ async def chay_worker(
                     )
             loi_truoc = None
         except Exception as exc:
-            # Chỉ log khi lỗi đổi; không log tham số (mảng dài).
-            loi = f"{type(exc).__name__}: {str(getattr(exc, 'orig', exc)).splitlines()[0][:200]}"
+            # Chỉ log khi lỗi đổi; không log tham số (mảng dài). mo_ta_loi_db chịu được lỗi không có thông
+            # báo (tự cắt dòng đầu sẽ ném IndexError ngay trong khối này và làm worker dừng hẳn).
+            loi = mo_ta_loi_db(exc)
             if loi != loi_truoc:
                 log.warning("Không ghi được incident_second, giữ lại trong bộ nhớ: %s", loi)
                 loi_truoc = loi

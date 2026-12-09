@@ -23,6 +23,22 @@ async def lifespan(app: FastAPI):
 
     print("[MODEL INIT] Học máy ở chế độ thủ công: không nạp model khi khởi động.")
 
+    # Dựng lại 6 mảng số đo từ 30 phút gần nhất của sensor_data_second TRƯỚC khi nhận số đo mới, để
+    # T1/T2/T3 (kể cả giữ mức khi mất đầu dò) không phải tích lũy lại từ đầu. DB lỗi thì vẫn chạy
+    # với 6 mảng rỗng. Quá hạn chờ thì khởi động tiếp; lần đọc vẫn chạy nền và nạp vào đoạn đã gửi
+    # khi xong, nên không đụng tới số đo mới.
+    try:
+        so_nap = await asyncio.wait_for(
+            asyncio.to_thread(sensor_data_second.dung_lai_bo_dem, sensor_data_second.lay_bo_dem()),
+            timeout=20,
+        )
+        print(f"[SENSOR INIT] Đã nạp {so_nap} số đo gần nhất từ sensor_data_second vào 6 mảng.")
+    except Exception as exc:
+        print(
+            "[SENSOR INIT] Chưa dựng lại được 6 mảng, T1/T2/T3 tích lũy lại từ đầu "
+            f"({sensor_data_second.mo_ta_loi_db(exc)})."
+        )
+
     # Khởi động MQTT Listener nếu bật
     from src.services.mqtt_service import lay_mqtt_listener
 
@@ -83,18 +99,28 @@ async def lifespan(app: FastAPI):
     finally:
         print("Shutting down...")
         stop_het_han.set()
-        await het_han_task
+        await _cho_worker_dung(het_han_task)
         if settings.mqtt_enabled:
             listener.stop()
         listener.on_sample = None
+        # Số đo còn trong hàng đợi luồng sự cố bị bỏ: sự cố mở dở khi tắt server không còn ai theo dõi.
         xu_ly_so_do_task.cancel()
-        # Listener đã dừng → không còn số đo mới; worker chuyển nốt số đo còn lại rồi thoát.
+        # Listener đã dừng → không còn số đo mới; hai worker lưu gửi nốt phần chưa gửi rồi thoát.
         # Worker nhãn gửi nốt trước: nó dùng chung kết nối với worker số đo, worker số đo đóng kết nối sau cùng.
         stop_luu_nhan.set()
-        await luu_nhan_task
+        await _cho_worker_dung(luu_nhan_task)
         stop_luu_so_do.set()
-        await luu_so_do_task
+        await _cho_worker_dung(luu_so_do_task)
         await incident_store.aclose_http_client()
+
+
+async def _cho_worker_dung(task: asyncio.Task) -> None:
+    """Chờ một worker nền dừng. Worker đã chết vì lỗi thì chỉ in lỗi: các worker sau vẫn phải gửi nốt
+    số đo / nhãn chưa lưu, không được bỏ dở vì lỗi của worker trước."""
+    try:
+        await task
+    except Exception as exc:
+        print(f"[SHUTDOWN] Worker {task.get_name()} đã dừng vì lỗi: {exc!r}")
 
 
 app = FastAPI(

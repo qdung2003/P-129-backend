@@ -11,16 +11,23 @@ import weakref
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.concurrency import run_in_threadpool
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from src.agents.graph import agent
-from src.api.auth import ROLE_BQL, CurrentUser, require_bql, require_user, scope_apartment
+from src.api.auth import (
+    ROLE_BQL,
+    CurrentUser,
+    require_bql,
+    require_internal_call,
+    require_user,
+    scope_apartment,
+    scope_incident_positions,
+)
 from src.config import get_settings
 from src.models.incidents import (
-    CanhBaoRequest,
     DecisionResponse,
     DongYRequest,
     IncidentHistoryItem,
@@ -30,8 +37,9 @@ from src.models.incidents import (
     RejectRequest,
 )
 from src.models.schemas import ChatRequest, ChatResponse
-from src.services import incident_pipeline, incident_store
+from src.services import incident_pipeline, incident_store, lich_su_so_do
 from src.services.incident_store import SupabaseStoreError
+from src.services.sensor_data_second import VI_TRI_HOP_LE
 
 logger = logging.getLogger("ai20k.api")
 
@@ -85,7 +93,10 @@ def _session_lock(session_id: str) -> asyncio.Lock:
     return lock
 
 
-@router.post("/chat", response_model=ChatResponse)
+# Chat agent và duyệt hành động của chat không có tài khoản/vai trò, mỗi lượt gọi tốn tới 8 lần gọi
+# LLM, frontend cũng không dùng → chỉ nhận lượt gọi trong project (cùng máy backend), xem
+# require_internal_call.
+@router.post("/chat", response_model=ChatResponse, dependencies=[Depends(require_internal_call)])
 async def chat(request: ChatRequest) -> ChatResponse:
     """Chat với AI agent. Nếu agent đang chờ human review, response chứa hướng dẫn resume."""
     config = _config(request.session_id)
@@ -113,7 +124,7 @@ class ResumeRequest(BaseModel):
     resume: Literal["approve", "reject"]  # sai giá trị → 422, không vào tới graph
 
 
-@router.post("/chat/resume", response_model=ChatResponse)
+@router.post("/chat/resume", response_model=ChatResponse, dependencies=[Depends(require_internal_call)])
 async def chat_resume(request: ResumeRequest) -> ChatResponse:
     """Resume sau HITL interrupt — phê duyệt hoặc từ chối hành động rủi ro."""
     config = _config(request.session_id)
@@ -168,6 +179,23 @@ async def lay_telemetry_moi_nhat(
     return {"thoi_gian_cap_nhat": datetime.now(UTC), "du_lieu": rows}
 
 
+@router.get("/telemetry/lich_su")
+async def doc_lich_su_so_do(
+    _nguoi_xem: Annotated[str, Depends(require_bql)],
+    can_ho: str = Query(min_length=1, max_length=32),
+    khoang: Literal["1h", "24h", "7d"] = "1h",
+):
+    """Lịch sử số đo của một vị trí (chỉ BQL): 1h từng số đo, 24h mỗi phút, 7d mỗi 10 phút.
+
+    Dòng gộp là giá trị cao nhất trong mốc (services/lich_su_so_do.py). DB lỗi → chỉ phần còn
+    trong bộ nhớ backend, kèm chi_trong_bo_nho = true.
+    """
+    vi_tri = can_ho.strip()
+    if vi_tri not in VI_TRI_HOP_LE:
+        raise HTTPException(status_code=422, detail="Vị trí phải là 0 (hành lang) hoặc 1-4.")
+    return await run_in_threadpool(lich_su_so_do.doc_lich_su, vi_tri, khoang)
+
+
 @router.get("/telemetry/can_ho")
 async def lay_danh_sach_can_ho(
     user: Annotated[CurrentUser, Depends(require_user)],
@@ -196,32 +224,22 @@ async def lay_danh_sach_can_ho(
 # ============================================================
 
 
-@router.post("/su_co", status_code=201, response_model=IncidentResponse)
-async def tao_su_co(
-    canh_bao: CanhBaoRequest,
-    nguoi_tao: Annotated[str, Depends(require_bql)],
-) -> IncidentResponse:
-    """BQL tự mở sự cố mức Cao, chờ duyệt (không tự thực thi khi quá hạn)."""
-    try:
-        incident = await incident_pipeline.tao_su_co_thu_cong(canh_bao, actor=nguoi_tao)
-    except SupabaseStoreError as exc:
-        raise _store_error(exc) from exc
-    return IncidentResponse(**incident)
-
-
+# Sự cố chỉ do pipeline (incident_pipeline.xu_ly_so_do) mở theo đợt cảnh báo; không có API tạo tay
+# vì sự cố tạo ngoài đợt làm một căn có hai sự cố chờ, hoặc bị cảnh báo sau đó ghi đè.
 @router.get("/su_co", response_model=IncidentListResponse)
 async def lay_su_co(
     user: Annotated[CurrentUser, Depends(require_user)],
     trang_thai: Literal["cho_phe_duyet"] = "cho_phe_duyet",
     limit: int = Query(default=50, ge=1, le=200),
 ) -> IncidentListResponse:
-    """Sự cố đang chờ BQL duyệt. Cư dân chỉ thấy của căn mình (để nhận cảnh báo), không thấy nội dung LLM."""
+    """Sự cố đang chờ BQL duyệt. Cư dân thấy của căn mình và hành lang chung (để nhận cảnh báo),
+    không thấy nội dung LLM."""
     try:
-        incidents = await incident_store.list_pending(limit=limit, can_ho=scope_apartment(user, None))
+        incidents = await incident_store.list_pending(limit=limit, can_ho=scope_incident_positions(user, None))
     except SupabaseStoreError as exc:
         raise _store_error(exc) from exc
     if user.role != ROLE_BQL:
-        incidents = [incident_pipeline.an_phan_tich_llm(item) for item in incidents]
+        incidents = [incident_pipeline.ban_xem_cho_cu_dan(item) for item in incidents]
     return IncidentListResponse(du_lieu=[IncidentResponse(**item) for item in incidents])
 
 
@@ -234,10 +252,10 @@ async def lich_su_su_co(
     den: datetime | None = None,
     limit: int = Query(default=100, ge=1, le=500),
 ) -> IncidentHistoryResponse:
-    """Lịch sử sự cố kèm quyết định duyệt. Cư dân chỉ xem căn mình, không thấy nội dung LLM."""
+    """Lịch sử sự cố kèm quyết định duyệt. Cư dân xem căn mình và hành lang chung, không thấy nội dung LLM."""
     try:
         items = await incident_store.list_history(
-            can_ho=scope_apartment(user, can_ho),
+            can_ho=scope_incident_positions(user, can_ho),
             trang_thai=trang_thai,
             tu=tu,
             den=den,
@@ -246,7 +264,7 @@ async def lich_su_su_co(
     except SupabaseStoreError as exc:
         raise _store_error(exc) from exc
     if user.role != ROLE_BQL:
-        items = [incident_pipeline.an_phan_tich_llm(item) for item in items]
+        items = [incident_pipeline.ban_xem_cho_cu_dan(item) for item in items]
     return IncidentHistoryResponse(du_lieu=[IncidentHistoryItem(**item) for item in items])
 
 
@@ -264,6 +282,29 @@ async def su_co_can_doi_soat(
     except SupabaseStoreError as exc:
         raise _store_error(exc) from exc
     return IncidentHistoryResponse(du_lieu=[IncidentHistoryItem(**item) for item in items])
+
+
+# Đặt sau /su_co/lich_su và /su_co/can_doi_soat: route khai báo trước được khớp trước.
+@router.get("/su_co/{su_kien_id}", response_model=IncidentHistoryItem)
+async def chi_tiet_su_co(
+    su_kien_id: Annotated[int, Path(gt=0, le=9_007_199_254_740_991)],
+    user: Annotated[CurrentUser, Depends(require_user)],
+) -> IncidentHistoryItem:
+    """Một sự cố kèm quyết định duyệt, cho trang chi tiết mở theo mã (kể cả sự cố cũ ngoài lịch sử gần đây).
+
+    Cư dân xem được sự cố của căn mình và hành lang chung, không thấy nội dung LLM. Sự cố ở vị trí khác trả
+    404 như không tồn tại, để không dò được sự cố của căn khác theo mã.
+    """
+    try:
+        item = await incident_store.get_history_item(su_kien_id)
+    except SupabaseStoreError as exc:
+        raise _store_error(exc) from exc
+    duoc_xem = scope_incident_positions(user, None)
+    if item is None or (duoc_xem is not None and item["can_ho"] not in duoc_xem):
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự cố.")
+    if user.role != ROLE_BQL:
+        item = incident_pipeline.ban_xem_cho_cu_dan(item)
+    return IncidentHistoryItem(**item)
 
 
 @router.post("/su_co/{su_kien_id}/dong_y", response_model=DecisionResponse)
@@ -355,8 +396,8 @@ async def xu_ly_telemetry_mqtt(
 
 
 @router.get("/telemetry/models")
-def lay_danh_sach_models():
-    """Liệt kê model đã nạp; xem danh sách không tự nạp model từ ổ đĩa."""
+def lay_danh_sach_models(_nguoi_xem: Annotated[str, Depends(require_bql)]):
+    """Liệt kê model đã nạp (chỉ BQL, như nạp lại model); xem danh sách không tự nạp model từ ổ đĩa."""
     from src.agents.nodes.detect_anomaly import lay_quan_ly_model
 
     qm = lay_quan_ly_model()
@@ -412,9 +453,11 @@ async def suc_khoe_cam_bien(
     return {"so_gio": gio, "thong_bao": [tb.model_dump() for tb in thong_bao]}
 
 
-@router.get("/telemetry/mqtt/status")
+@router.get("/telemetry/mqtt/status", dependencies=[Depends(require_internal_call)])
 def lay_trang_thai_mqtt():
-    """Xem trạng thái kết nối của MQTT Listener nền."""
+    """Xem trạng thái kết nối của MQTT Listener nền (chỉ trong project: trả cả địa chỉ broker).
+
+    Trạng thái bật/kết nối không kèm địa chỉ đã có ở /health cho mọi người."""
     from src.config import get_settings
     from src.services.mqtt_service import lay_mqtt_listener
 

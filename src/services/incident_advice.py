@@ -25,7 +25,7 @@ from typing import Any
 
 from src.agents.tools.action_policy import ACTIONS, auto_actions, can_auto, proposable_actions
 from src.agents.tools.llm_advisor import Advice, incidents_of, mo_ta_ly_do, template_for
-from src.models.schemas import KetQuaBuoc3, MucNguyHiem
+from src.models.schemas import KetQuaBuoc3, MucNguyHiem, ten_vi_tri
 
 GIAY_BO_QUA_LAP_LAI = 300
 # Sự cố tạo trước khi có danh sách đề xuất: cột de_xuat = "kich_chuong_mo_phong" (chuông mô phỏng
@@ -75,7 +75,7 @@ def _lenh_tu_dong(loai_su_co: list[str], muc_do: str, da_chay_gan_day: set[str],
         if not can_auto(ten, muc, loai_su_co):
             continue
         if ten in da_chay_gan_day:
-            ly_do, trang_thai = "Đã chạy cho căn hộ trong 5 phút gần nhất.", "bo_qua"
+            ly_do, trang_thai = "Đã chạy cho vị trí này trong 5 phút gần nhất.", "bo_qua"
         else:
             ly_do = f"Mức Khẩn cấp, loại sự cố {loai}: action_policy cho phép tự chạy, không chờ BQL."
             trang_thai = "da_thuc_thi"
@@ -89,17 +89,16 @@ def tu_van_ban_dau(
     *,
     da_chay_gan_day: set[str],
     now: datetime,
-    ly_do: Iterable[str] = (),
     truoc: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Các khóa tư vấn / lệnh của phan_tich khi mở sự cố, hoặc khi nâng mức (`truoc` = phan_tich cũ).
 
-    Không gọi LLM. kq3 None (sự cố BQL tự mở): chưa biết loại sự cố → hướng dẫn chung, đề xuất
-    kích chuông khu. `ly_do`: lý do rule khi không có kq3.
+    Không gọi LLM. kq3 None (kết quả phát hiện thiếu ket_qua_agent hợp lệ): chưa biết loại sự cố →
+    hướng dẫn chung, đề xuất kích chuông khu.
     """
     muc = MUC[muc_do]
     loai_su_co = incidents_of(kq3) if kq3 is not None else []
-    reasons = mo_ta_ly_do(kq3.ket_qua_buoc2.ket_qua_rule) if kq3 is not None else list(ly_do)
+    reasons = mo_ta_ly_do(kq3.ket_qua_buoc2.ket_qua_rule) if kq3 is not None else []
     adv = template_for(loai_su_co, reasons, muc)
     de_xuat = [{"ten_hanh_dong": ten, "ly_do": ly_do_lenh} for ten, ly_do_lenh in adv.actions]
     tu_dong = _lenh_tu_dong(loai_su_co, muc_do, da_chay_gan_day, now)
@@ -195,14 +194,20 @@ def da_tu_dong(phan_tich: dict[str, Any]) -> list[str]:
 # ============================================================
 
 
-def ap_dung_tu_van_llm(phan_tich: dict[str, Any], adv: Advice, muc_do: str) -> dict[str, Any] | None:
-    """phan_tich mới với tư vấn LLM; None nếu sự cố đã đổi mức kể từ lúc gọi LLM (kết quả đã cũ).
+def ap_dung_tu_van_llm(
+    phan_tich: dict[str, Any], adv: Advice, muc_do: str, loai_su_co: Iterable[str]
+) -> dict[str, Any] | None:
+    """phan_tich mới với tư vấn LLM; None nếu sự cố đã đổi mức hoặc loại sự cố kể từ lúc gọi LLM
+    (kết quả đã cũ, vd them_loai_su_co vừa thêm loại: đề xuất của LLM thiếu lệnh của loại mới).
 
+    loai_su_co: loại sự cố của sự cố lúc lên lịch gọi LLM.
     LLM không đề xuất lệnh hợp lệ nào thì giữ đề xuất hiện có (yêu cầu duyệt ở mức Cao không rỗng).
     """
     tu_van = phan_tich.get("tu_van")
     hitl = phan_tich.get("hitl") or {}
     if not isinstance(tu_van, dict) or tu_van.get("muc_do") != muc_do or hitl.get("muc_do") != muc_do:
+        return None
+    if set(tu_van.get("loai_su_co") or []) != set(loai_su_co):
         return None
     de_xuat = [{"ten_hanh_dong": ten, "ly_do": ly_do} for ten, ly_do in adv.actions]
     return {
@@ -243,7 +248,7 @@ def ket_qua_duyet(
         if ten not in ACTIONS:  # phòng vệ lớp cuối, như alert_hitl.node_hitl_cho_duyet
             ly_do, trang_thai, khoa = "Ngoài bảng chính sách hành động.", "bo_qua", "ngoai_bang"
         elif ten in da_chay_gan_day:
-            ly_do, trang_thai, khoa = "Đã chạy cho căn hộ trong 5 phút gần nhất.", "bo_qua", "gan_day"
+            ly_do, trang_thai, khoa = "Đã chạy cho vị trí này trong 5 phút gần nhất.", "bo_qua", "gan_day"
         else:
             ly_do, trang_thai, khoa = "BQL duyệt.", "da_thuc_thi", "da_thuc_thi"
         nhom[khoa].append(mo_ta(ten))
@@ -253,9 +258,9 @@ def ket_qua_duyet(
         return [], "bo_qua", "Không còn lệnh chờ duyệt; các lệnh an toàn đã tự chạy ở mức Khẩn cấp."
     cau = []
     if nhom["da_thuc_thi"]:
-        cau.append(f"Đã thực thi (mô phỏng) cho căn hộ {can_ho}: {', '.join(nhom['da_thuc_thi'])}.")
+        cau.append(f"Đã thực thi (mô phỏng) cho {ten_vi_tri(can_ho)}: {', '.join(nhom['da_thuc_thi'])}.")
     if nhom["gan_day"]:
-        cau.append(f"Bỏ qua vì đã chạy cho căn hộ {can_ho} trong 5 phút gần nhất: {', '.join(nhom['gan_day'])}.")
+        cau.append(f"Bỏ qua vì đã chạy cho {ten_vi_tri(can_ho)} trong 5 phút gần nhất: {', '.join(nhom['gan_day'])}.")
     if nhom["ngoai_bang"]:
         cau.append(f"Bỏ qua lệnh ngoài bảng chính sách: {', '.join(nhom['ngoai_bang'])}.")
     return ket_qua, "da_thuc_thi" if nhom["da_thuc_thi"] else "bo_qua", " ".join(cau)

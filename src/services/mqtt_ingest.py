@@ -15,7 +15,7 @@ Chức năng chính:
    (quá cũ, hoặc sớm hơn đồng hồ backend quá LECH_TUONG_LAI_TOI_DA_GIAY do lệch đồng hồ thiết bị).
    Đầu dò mất hoặc ngoài giới hạn vật lý chỉ bỏ riêng đầu dò đó (= None, không thay bằng 0): các đầu
    dò còn lại hợp lệ vẫn được lưu và đưa vào phát hiện. Không còn đầu dò hợp lệ nào, giá trị không
-   phải số hoặc thời điểm sai → bỏ cả bản tin.
+   phải số, thời điểm sai hoặc vị trí ngoài 0-4 → bỏ cả bản tin.
 6. Đóng gói thành `DuLieuCamBien` chuẩn cho Pipeline Bước 2.
 """
 
@@ -31,7 +31,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from src.config import get_settings
-from src.models.schemas import DuLieuCamBien
+from src.models.schemas import DuLieuCamBien, ten_vi_tri
+from src.services.sensor_data_second import VI_TRI_HOP_LE
 
 log = logging.getLogger(__name__)
 settings = get_settings()
@@ -140,6 +141,13 @@ def _trich_xuat_can_ho_tu_topic(topic: str) -> str | None:
     return None
 
 
+def _vi_tri_trong_payload(data: dict[str, Any]) -> str:
+    """Mã vị trí ghi trong payload, "" nếu không có. Số 0 (hành lang chung, kiểu số như cột apartment_id
+    trên Supabase) là một vị trí, không phải "không có": chỉ None và chuỗi rỗng mới tính là thiếu."""
+    gia_tri = data.get("can_ho")
+    return "" if gia_tri is None else str(gia_tri)
+
+
 def _kiem_tra_thoi_diem(
     ts_str: str,
     now_dt: datetime | None = None,
@@ -238,29 +246,37 @@ def tiep_nhan_tin_nhan_mqtt(
     trang_thai_thiet_bi = str(data.get("status", "")).lower()
     co_ket_noi = data.get("connected", True)
     if trang_thai_thiet_bi in {"disconnected", "offline", "lost", "mat_ket_noi"} or co_ket_noi is False:
-        can_ho_info = data.get("can_ho") or _trich_xuat_can_ho_tu_topic(topic) or "UNKNOWN"
+        # Không đọc được vị trí thì để trống: mqtt_service không gửi cảnh báo ra topic không có vị trí.
+        can_ho_info = _vi_tri_trong_payload(data) or _trich_xuat_can_ho_tu_topic(topic) or ""
+        noi_thiet_bi = ten_vi_tri(can_ho_info) if can_ho_info else "vị trí chưa rõ"
         return KetQuaTiepNhanMQTT(
             thanh_cong=False,
             trang_thai=TrangThaiKetNoi.MAT_KET_NOI,
             can_ho=can_ho_info,
-            thong_bao=f"Thiết bị căn hộ {can_ho_info} thông báo mất kết nối mạng",
+            thong_bao=f"Thiết bị ở {noi_thiet_bi} thông báo mất kết nối mạng",
             chi_tiet_loi={"status": trang_thai_thiet_bi, "topic": topic},
         )
 
-    # 5. Xác định mã căn hộ
-    if not data.get("can_ho"):
-        can_ho_topic = _trich_xuat_can_ho_tu_topic(topic)
-        if can_ho_topic:
-            data["can_ho"] = can_ho_topic
-        else:
-            return KetQuaTiepNhanMQTT(
-                thanh_cong=False,
-                trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
-                thong_bao="Thiếu thông tin căn hộ (can_ho) trong cả payload và topic MQTT",
-                chi_tiet_loi={"topic": topic, "payload": data},
-            )
+    # 5. Xác định mã vị trí: payload trước, topic sau
+    can_ho = _vi_tri_trong_payload(data) or _trich_xuat_can_ho_tu_topic(topic) or ""
+    if not can_ho:
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+            thong_bao="Thiếu thông tin căn hộ (can_ho) trong cả payload và topic MQTT",
+            chi_tiet_loi={"topic": topic, "payload": data},
+        )
 
-    can_ho = str(data["can_ho"])
+    # Vị trí ngoài 0-4 không có trong 6 mảng số đo (sensor_data_second.VI_TRI_HOP_LE) nên T1/T2/T3 luôn
+    # ra An toàn: bỏ cả bản tin như lỗi dữ liệu để thiết bị khai sai mã được báo lỗi, không im lặng.
+    if can_ho not in VI_TRI_HOP_LE:
+        return KetQuaTiepNhanMQTT(
+            thanh_cong=False,
+            trang_thai=TrangThaiKetNoi.LOI_DU_LIEU,
+            can_ho=can_ho,
+            thong_bao=f"Vị trí '{can_ho[:32]}' không có trong tòa nhà (0 = hành lang chung, 1-4 = căn hộ)",
+            chi_tiet_loi={"can_ho": can_ho[:32], "vi_tri_hop_le": list(VI_TRI_HOP_LE)},
+        )
 
     # Lỗi một đầu dò (mất, hoặc ngoài giới hạn vật lý) chỉ bỏ riêng đầu dò đó (= None, không thay
     # bằng 0): không được chặn xét nguy hiểm từ các đầu dò còn lại hợp lệ.
