@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -22,6 +23,7 @@ from typing import Any
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.agents.evidence_analysis import phan_tich_bang_chung
 from src.config import get_settings
 from src.services import local_incidents, sensor_data_second, so_do_gan_nhat
 from src.services.incident_advice import (
@@ -174,9 +176,32 @@ async def _request(
         return None
 
 
+# Nhận định local kiểu cũ (trước 60db591): liệt kê từng số đo "Tại <ISO>: nhiệt ... °C, khói ...".
+_NHAN_DINH_LIET_KE = re.compile(r"^Tại \S+: nhiệt ")
+
+
+def _tom_tat_lai_ban_cu(analysis: dict[str, Any], can_ho: str, bang_chung: list[dict[str, Any]]) -> None:
+    """Sự cố lưu nhận định kiểu liệt kê thì dựng lại bản tóm tắt đầu → cuối từ bằng chứng đã lưu.
+
+    Chỉ thay văn bản local (nhan_dinh khi nguồn không phải LLM, nhan_dinh_co_ban); không ghi lại DB.
+    """
+    cu_chinh = analysis.get("nguon") != "llm" and _NHAN_DINH_LIET_KE.match(str(analysis.get("nhan_dinh") or ""))
+    cu_co_ban = _NHAN_DINH_LIET_KE.match(str(analysis.get("nhan_dinh_co_ban") or ""))
+    if not (cu_chinh or cu_co_ban):
+        return
+    moi = phan_tich_bang_chung({"can_ho": can_ho, "bang_chung": bang_chung})["phan_tich"]
+    if cu_co_ban:
+        analysis["nhan_dinh_co_ban"] = moi["nhan_dinh"]
+    if cu_chinh:
+        analysis["nhan_dinh"] = moi["nhan_dinh"]
+        if "gioi_han" in moi:
+            analysis["gioi_han"] = moi["gioi_han"]
+
+
 def _row_to_incident(row: dict[str, Any]) -> dict[str, Any]:
     stored = row.get("phan_tich")
     analysis = dict(stored) if isinstance(stored, dict) else {}
+    _tom_tat_lai_ban_cu(analysis, row["can_ho"], row.get("bang_chung") or [])
     analysis.setdefault("nguon", "local")
     analysis["so_mau"] = max(1, int(analysis.get("so_mau") or 1))
     if not analysis.get("nhan_dinh"):
