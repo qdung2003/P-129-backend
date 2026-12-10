@@ -89,7 +89,7 @@ def _bang_chung(
     so_do: list[tuple[datetime, dict[str, float | None]]], nhan_theo_luc: dict[datetime, Nhan]
 ) -> list[dict[str, Any]]:
     """Mẫu bằng chứng: số đo từ 6 mảng kèm 8 nhãn của đúng thời điểm đó trong 10 mảng.
-    Không kèm mã căn hộ: bằng chứng chỉ thuộc một căn, đã có ở cột can_ho của sự cố."""
+    Không kèm mã căn hộ: bằng chứng chỉ thuộc một căn, đã có ở cột apartment_id của sự cố."""
     ket_qua = []
     for luc, gia_tri in so_do:
         nhan = nhan_theo_luc.get(luc) or {}

@@ -1,6 +1,6 @@
 """Tư vấn và lệnh của sự cố trong luồng tự động (incident_pipeline, incident_store).
 
-Mỗi sự cố mang các khóa sau trong cột phan_tich (không thêm cột cho bảng su_co):
+Mỗi sự cố mang các khóa sau trong phan_tich (cột analysis của bảng incident, không thêm cột):
 
 - tu_van: loại sự cố (chỉ từ cảm biến ở mức cao nhất, llm_advisor.incidents_of), giải thích cho
   BQL, hướng dẫn cư dân soạn sẵn theo loại sự cố và hướng dẫn bổ sung do LLM viết.
@@ -223,16 +223,17 @@ def ap_dung_tu_van_llm(
 
 
 def hanh_dong_da_chay(rows: Iterable[dict[str, Any]], since: datetime) -> set[str]:
-    """Lệnh đã thực thi (tự động hoặc được duyệt) từ `since`, đọc từ bản ghi su_co thô của một căn."""
+    """Lệnh đã thực thi (tự động hoặc được duyệt) từ `since`, đọc từ bản ghi incident thô của một căn
+    (tên cột tiếng Anh: analysis, execution_result, decided_at)."""
     da_chay: set[str] = set()
     for row in rows:
-        phan_tich = row.get("phan_tich") if isinstance(row.get("phan_tich"), dict) else {}
+        phan_tich = row.get("analysis") if isinstance(row.get("analysis"), dict) else {}
         for item in [*(phan_tich.get("hanh_dong_tu_dong") or []), *(phan_tich.get("ket_qua_hanh_dong") or [])]:
             luc = _doc_thoi_gian(item.get("luc"))
             if item.get("ket_qua") == "da_thuc_thi" and luc is not None and luc >= since:
                 da_chay.add(item["ten_hanh_dong"])
-        if "ket_qua_hanh_dong" not in phan_tich and row.get("ket_qua_thuc_thi") == "da_thuc_thi":
-            luc = _doc_thoi_gian(row.get("quyet_dinh_luc"))
+        if "ket_qua_hanh_dong" not in phan_tich and row.get("execution_result") == "da_thuc_thi":
+            luc = _doc_thoi_gian(row.get("decided_at"))
             if luc is not None and luc >= since:
                 da_chay.add(HANH_DONG_SU_CO_CU)
     return da_chay
@@ -279,16 +280,17 @@ def de_xuat_cua(phan_tich: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def ket_qua_hanh_dong_cua(row: dict[str, Any], phan_tich: dict[str, Any]) -> list[dict[str, Any]]:
+    """Kết quả từng lệnh; `row` là bản ghi incident thô (tên cột tiếng Anh)."""
     ket_qua = phan_tich.get("ket_qua_hanh_dong")
     if isinstance(ket_qua, list):
         return ket_qua
-    if row.get("ket_qua_thuc_thi"):  # sự cố cũ: một kết quả chung cho chuông mô phỏng
+    if row.get("execution_result"):  # sự cố cũ: một kết quả chung cho chuông mô phỏng
         return [
             {
                 "ten_hanh_dong": HANH_DONG_SU_CO_CU,
-                "ket_qua": row["ket_qua_thuc_thi"],
-                "ly_do": row.get("ly_do_thuc_thi"),
-                "luc": row.get("quyet_dinh_luc"),
+                "ket_qua": row["execution_result"],
+                "ly_do": row.get("execution_reason"),
+                "luc": row.get("decided_at"),
             }
         ]
     return []

@@ -1,3 +1,6 @@
+-- BANG CU: tu 2026-12-10 backend dung incident / audit (incident.sql); su_co / su_co_audit giu nguyen tren
+-- Supabase, backend khong doc/ghi. File nay chi con de tham khao / dung lai DB cu.
+--
 -- Bang su co HITL (su_co) va audit (su_co_audit). Chay trong Supabase Dashboard -> SQL Editor.
 -- Dung lai tu schema dang chay tren Supabase ngay 2026-12-09, thay cho supabase/migrations/001_su_co.sql
 -- (da xoa o commit 039233d).

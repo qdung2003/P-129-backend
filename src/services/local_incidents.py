@@ -9,60 +9,101 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA = """
-create table if not exists su_co (
+create table if not exists incident (
     id integer primary key,
-    can_ho text not null,
-    trang_thai text not null,
-    bang_chung text not null,
-    phan_tich text not null,
-    phien_ban integer not null default 1,
-    muc_do text,
-    han_duyet_luc text,
-    quyet_dinh_luc text,
-    quyet_dinh_boi text,
-    ly_do_quyet_dinh text,
-    ket_qua_thuc_thi text,
-    ly_do_thuc_thi text
+    created_at text not null default current_timestamp,
+    apartment_id text not null,
+    status text not null,
+    evidence text not null,
+    analysis text not null,
+    version integer not null default 1,
+    severity text,
+    review_deadline text,
+    decided_at text,
+    decided_by text,
+    decision_reason text,
+    execution_result text,
+    execution_reason text
 );
-create index if not exists su_co_trang_thai_id on su_co (trang_thai, id desc);
-create index if not exists su_co_can_ho_id on su_co (can_ho, id desc);
-create table if not exists su_co_audit (
-    id integer primary key,
-    su_co_id integer not null references su_co(id),
-    hanh_dong text not null,
-    nguoi_thuc_hien text not null,
-    du_lieu text not null,
-    created_at text not null default current_timestamp
+create index if not exists incident_status_id on incident (status, id desc);
+create index if not exists incident_apartment_id_id on incident (apartment_id, id desc);
+create table if not exists audit (
+    audit_id integer primary key,
+    incident_id integer not null references incident(id),
+    action text not null,
+    actor text not null,
+    details text not null
 );
 """
+# Cùng tên cột tiếng Anh với backend/src/sql/incident.sql; khóa trong jsonb và giá trị vẫn tiếng Việt.
+# audit không có cột thời gian: giờ tạo = incident.created_at, giờ quyết định = incident.decided_at, lệnh tự
+# chạy = luc trong details.
 
-_JSON_COLUMNS = ("bang_chung", "phan_tich")
+_JSON_COLUMNS = ("evidence", "analysis")
 # Cột ghi khi tạo sự cố (row của incident_store còn có thể kèm khóa khác, vd trong test).
-_COT_TAO = ("can_ho", "trang_thai", "bang_chung", "phan_tich", "phien_ban", "muc_do", "han_duyet_luc")
-# Cột đã bỏ khỏi su_co (như backend/src/sql/su_co_rut_gon.sql); file SQLite tạo trước đó vẫn còn.
-_COT_DA_BO = ("de_xuat", "quyet_dinh", "updated_at")
-# File SQLite tạo trước khi tách cột (như backend/src/sql/su_co_tach_cot.sql): thêm cột, chép giá trị
-# từ phan_tich rồi xóa khỏi phan_tich.
-_TACH_COT = """
-alter table su_co add column phien_ban integer not null default 1;
-alter table su_co add column muc_do text;
-alter table su_co add column han_duyet_luc text;
-update su_co set
-    phien_ban = coalesce(json_extract(phan_tich, '$.phien_ban'), 1),
-    muc_do = json_extract(phan_tich, '$.hitl.muc_do'),
-    han_duyet_luc = json_extract(phan_tich, '$.hitl.han_duyet_luc'),
-    phan_tich = json_remove(phan_tich, '$.phien_ban', '$.hitl.muc_do', '$.hitl.han_duyet_luc');
-"""
+_COT_TAO = ("apartment_id", "status", "evidence", "analysis", "version", "severity", "review_deadline")
+# File SQLite tạo trước khi đổi tên bảng có su_co / su_co_audit (cột tiếng Việt): chép một lần sang
+# incident / audit, giữ nguyên bảng cũ. su_co cũ không có created_at: lấy giờ dòng tao_su_co của su_co_audit.
+# su_co chưa có cột phien_ban (trước khi tách cột) thì lấy 3 trường từ phan_tich.
+# Cột cũ -> cột mới (incident_chep_tu_su_co.sql ghép cùng cách).
+_DOI_TEN_COT_CU = {
+    "id": "id",
+    "can_ho": "apartment_id",
+    "trang_thai": "status",
+    "bang_chung": "evidence",
+    "quyet_dinh_luc": "decided_at",
+    "quyet_dinh_boi": "decided_by",
+    "ly_do_quyet_dinh": "decision_reason",
+    "ket_qua_thuc_thi": "execution_result",
+    "ly_do_thuc_thi": "execution_reason",
+}
+_COT_TACH = "analysis, version, severity, review_deadline"
+_TACH_DA_CO = "phan_tich, phien_ban, muc_do, han_duyet_luc"
+_TACH_TU_JSON = (
+    "json_remove(phan_tich, '$.phien_ban', '$.hitl.muc_do', '$.hitl.han_duyet_luc'), "
+    "coalesce(json_extract(phan_tich, '$.phien_ban'), 1), json_extract(phan_tich, '$.hitl.muc_do'), "
+    "json_extract(phan_tich, '$.hitl.han_duyet_luc')"
+)
+_GIO_TAO_TU_AUDIT = (
+    "coalesce((select a.created_at from su_co_audit a where a.su_co_id = su_co.id and a.hanh_dong = 'tao_su_co'"
+    " order by a.id limit 1), current_timestamp)"
+)
+# Khóa du_lieu của su_co_audit cũ chép lại dữ liệu đã có trong incident (cột, phan_tich, tên hành động):
+# bỏ khi chép sang audit.details (cùng danh sách với incident_chep_tu_su_co.sql).
+KHOA_AUDIT_CU_TRUNG = (
+    "trang_thai",
+    "quyet_dinh",
+    "hanh_dong",
+    "ket_qua_hanh_dong",
+    "ket_qua_thuc_thi",
+    "ly_do_thuc_thi",
+    "ly_do_quyet_dinh",
+    "can_ho_phat_sinh",
+    "hanh_dong_de_xuat",
+    "phien_ban_da_duyet",
+    "mo_phong",
+)
+_CHEP_AUDIT = (
+    "insert into audit (audit_id, incident_id, action, actor, details)"
+    " select id, su_co_id, hanh_dong, nguoi_thuc_hien,"
+    f" json_remove(du_lieu, {', '.join(repr('$.' + khoa) for khoa in KHOA_AUDIT_CU_TRUNG)}) from su_co_audit"
+)
 
 
-def _nang_cap(db: sqlite3.Connection) -> None:
-    """Đưa file SQLite tạo bằng schema cũ về schema hiện tại."""
-    co_san = {cot["name"] for cot in db.execute("pragma table_info(su_co)")}
-    for cot in _COT_DA_BO:
-        if cot in co_san:
-            db.execute(f"alter table su_co drop column {cot}")
-    if "phien_ban" not in co_san:
-        db.executescript(_TACH_COT)
+def _chep_bang_cu(db: sqlite3.Connection) -> None:
+    """Chép su_co / su_co_audit của file SQLite cũ sang incident / audit khi incident còn trống."""
+    bang = {r["name"] for r in db.execute("select name from sqlite_master where type = 'table'")}
+    if "su_co" not in bang or db.execute("select 1 from incident limit 1").fetchone():
+        return
+    cot_su_co = {cot["name"] for cot in db.execute("pragma table_info(su_co)")}
+    tach = _TACH_DA_CO if "phien_ban" in cot_su_co else _TACH_TU_JSON
+    gio_tao = _GIO_TAO_TU_AUDIT if "su_co_audit" in bang else "current_timestamp"
+    db.execute(
+        f"insert into incident ({', '.join(_DOI_TEN_COT_CU.values())}, {_COT_TACH}, created_at)"
+        f" select {', '.join(_DOI_TEN_COT_CU)}, {tach}, {gio_tao} from su_co"
+    )
+    if "su_co_audit" in bang:
+        db.execute(_CHEP_AUDIT)
 
 
 @contextmanager
@@ -72,29 +113,29 @@ def _connect(path: str) -> Iterator[sqlite3.Connection]:
         db.row_factory = sqlite3.Row
         db.execute("pragma foreign_keys = on")
         db.executescript(SCHEMA)
-        _nang_cap(db)
+        _chep_bang_cu(db)
         yield db
 
 
 def _serialize(row: sqlite3.Row) -> dict[str, Any]:
     return {
         **dict(row),
-        "bang_chung": json.loads(row["bang_chung"]),
-        "phan_tich": json.loads(row["phan_tich"]),
+        "evidence": json.loads(row["evidence"]),
+        "analysis": json.loads(row["analysis"]),
     }
 
 
-def _audit(db: sqlite3.Connection, incident_id: int, action: str, actor: str, payload: dict) -> None:
+def _audit(db: sqlite3.Connection, incident_id: int, action: str, actor: str, details: dict) -> None:
     db.execute(
-        "insert into su_co_audit (su_co_id, hanh_dong, nguoi_thuc_hien, du_lieu) values (?, ?, ?, ?)",
-        (incident_id, action, actor, json.dumps(payload, ensure_ascii=False)),
+        "insert into audit (incident_id, action, actor, details) values (?, ?, ?, ?)",
+        (incident_id, action, actor, json.dumps(details, ensure_ascii=False)),
     )
 
 
-def ghi_audit(path: str, incident_id: int, action: str, actor: str, payload: dict) -> None:
-    """Một dòng audit không đi kèm thay đổi su_co (vd lệnh tự chạy khi sự cố đang chờ được nâng mức)."""
+def ghi_audit(path: str, incident_id: int, action: str, actor: str, details: dict) -> None:
+    """Một dòng audit không đi kèm thay đổi incident (vd lệnh tự chạy khi sự cố đang chờ được nâng mức)."""
     with _connect(path) as db:
-        _audit(db, incident_id, action, actor, payload)
+        _audit(db, incident_id, action, actor, details)
 
 
 def create(path: str, row: dict, actor: str, audit: dict | None = None) -> dict:
@@ -105,7 +146,7 @@ def create(path: str, row: dict, actor: str, audit: dict | None = None) -> dict:
             if cot in row
         }
         insert = db.execute(
-            f"insert into su_co ({', '.join(values)}) values ({', '.join('?' for _ in values)})",
+            f"insert into incident ({', '.join(values)}) values ({', '.join('?' for _ in values)})",
             tuple(values.values()),
         )
         incident_id = insert.lastrowid
@@ -115,7 +156,7 @@ def create(path: str, row: dict, actor: str, audit: dict | None = None) -> dict:
 
 def get(path: str, incident_id: int) -> dict | None:
     with _connect(path) as db:
-        record = db.execute("select * from su_co where id = ?", (incident_id,)).fetchone()
+        record = db.execute("select * from incident where id = ?", (incident_id,)).fetchone()
         return _serialize(record) if record is not None else None
 
 
@@ -131,18 +172,18 @@ def list_incidents(
 ) -> list[dict]:
     """`apartment` là một vị trí hoặc vài vị trí (cư dân: căn mình + hành lang chung)."""
     filters = [
-        ("can_ho = ?", apartment if isinstance(apartment, str) else None),
-        ("trang_thai = ?", status),
-        ("quyet_dinh_luc >= ?", start.astimezone(UTC).isoformat(timespec="microseconds") if start else None),
-        ("quyet_dinh_luc <= ?", end.astimezone(UTC).isoformat(timespec="microseconds") if end else None),
+        ("apartment_id = ?", apartment if isinstance(apartment, str) else None),
+        ("status = ?", status),
+        ("decided_at >= ?", start.astimezone(UTC).isoformat(timespec="microseconds") if start else None),
+        ("decided_at <= ?", end.astimezone(UTC).isoformat(timespec="microseconds") if end else None),
     ]
     clauses = [clause for clause, value in filters if value is not None]
     params = [value for _, value in filters if value is not None]
     if isinstance(apartment, tuple) and apartment:
-        clauses.append(f"can_ho in ({', '.join('?' for _ in apartment)})")
+        clauses.append(f"apartment_id in ({', '.join('?' for _ in apartment)})")
         params.extend(apartment)
     if reconciliation_ids is not None:
-        missing_result = "trang_thai = 'da_duyet' and ket_qua_thuc_thi is null"
+        missing_result = "status = 'da_duyet' and execution_result is null"
         if reconciliation_ids:
             placeholders = ", ".join("?" for _ in reconciliation_ids)
             clauses.append(f"(({missing_result}) or id in ({placeholders}))")
@@ -151,34 +192,34 @@ def list_incidents(
             clauses.append(f"({missing_result})")
     where = " and ".join(clauses) or "1=1"
     with _connect(path) as db:
-        rows = db.execute(f"select * from su_co where {where} order by id desc limit ?", (*params, limit))
+        rows = db.execute(f"select * from incident where {where} order by id desc limit ?", (*params, limit))
         return [_serialize(row) for row in rows]
 
 
 def list_overdue(path: str, deadline: str, limit: int) -> list[dict]:
-    """Sự cố chờ duyệt có han_duyet_luc <= deadline (chuỗi ISO cùng dạng), cũ nhất trước."""
+    """Sự cố chờ duyệt có review_deadline <= deadline (chuỗi ISO cùng dạng), cũ nhất trước."""
     with _connect(path) as db:
         rows = db.execute(
-            "select * from su_co where trang_thai = 'cho_phe_duyet' and han_duyet_luc <= ? order by id limit ?",
+            "select * from incident where status = 'cho_phe_duyet' and review_deadline <= ? order by id limit ?",
             (deadline, limit),
         )
         return [_serialize(row) for row in rows]
 
 
 def update_pending(path: str, incident_id: int, version: int, patch: dict) -> dict | None:
-    """Cập nhật sự cố đang chờ duyệt nếu cột phien_ban vẫn bằng `version`.
+    """Cập nhật sự cố đang chờ duyệt nếu cột version vẫn bằng `version`.
 
     Trả None khi sự cố không còn chờ duyệt hoặc đã bị nơi khác sửa trước (optimistic lock).
     """
     with _connect(path) as db:
         db.execute("begin immediate")
         record = db.execute(
-            "select * from su_co where id = ? and trang_thai = 'cho_phe_duyet'", (incident_id,)
+            "select * from incident where id = ? and status = 'cho_phe_duyet'", (incident_id,)
         ).fetchone()
         if record is None:
             return None
         row = _serialize(record)
-        if row["phien_ban"] != version:
+        if row["version"] != version:
             return None
         _update(db, incident_id, patch)
         return {**row, **patch}
@@ -190,7 +231,7 @@ def _update(db: sqlite3.Connection, incident_id: int, patch: dict) -> None:
         for field, value in patch.items()
     }
     columns = ", ".join(f"{field} = ?" for field in values)
-    db.execute(f"update su_co set {columns} where id = ?", (*values.values(), incident_id))
+    db.execute(f"update incident set {columns} where id = ?", (*values.values(), incident_id))
 
 
 def decide(
@@ -198,24 +239,26 @@ def decide(
     incident_id: int,
     action: str,
     actor: str,
-    build_patch: Callable[[dict | None, list[dict]], tuple[dict, dict]],
+    build_patch: Callable[[dict | None, list[dict]], dict],
     recent_limit: int = 20,
 ) -> dict:
     """Ghi quyết định trong một giao dịch. build_patch nhận bản ghi hiện tại và các sự cố mới nhất
-    của cùng căn (để biết lệnh nào vừa chạy); ném lỗi thì giao dịch huỷ, không ghi gì."""
+    của cùng căn (để biết lệnh nào vừa chạy); ném lỗi thì giao dịch huỷ, không ghi gì. Audit của quyết
+    định có details rỗng: mọi thứ đã nằm trong incident."""
     with _connect(path) as db:
         db.execute("begin immediate")
-        record = db.execute("select * from su_co where id = ?", (incident_id,)).fetchone()
+        record = db.execute("select * from incident where id = ?", (incident_id,)).fetchone()
         row = _serialize(record) if record is not None else None
         recent_rows: list[dict] = []
         if row and action == "dong_y":
             recent_rows = [
                 _serialize(item)
                 for item in db.execute(
-                    "select * from su_co where can_ho = ? order by id desc limit ?", (row["can_ho"], recent_limit)
+                    "select * from incident where apartment_id = ? order by id desc limit ?",
+                    (row["apartment_id"], recent_limit),
                 )
             ]
-        patch, audit = build_patch(row, recent_rows)
+        patch = build_patch(row, recent_rows)
         _update(db, incident_id, patch)
-        _audit(db, incident_id, action, actor, audit)
+        _audit(db, incident_id, action, actor, {})
         return {**row, **patch}
