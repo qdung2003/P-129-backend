@@ -10,11 +10,16 @@ created_at và 8 mảng nhãn (4 cảm biến × 2 đường). Phần tử i c�
 
 - <cảm biến>_threshold: mức 0-4 của đường T1 + T3 (giá trị hiện tại giữ đủ thời gian T3).
 - <cảm biến>_speed: mức 0-4 của đường T2 + T3 (hiệu hai trung bình T3 số đo, trừ nhiễu).
+- null (cả 2 nhãn của cảm biến): cảm biến lỗi, tức bản tin không có số đo của nó. Mức giữ khi mất
+  đầu dò không ghi ở đây; luồng sự cố tự lấy nhãn khác null gần nhất (services/sensor_detection.py).
 
-Mức lấy từ rule_threshold.kiem_tra_rule. Chỉ thêm phần tử khi ít nhất 1 trong 8 loại có mức
->= 1 (các loại không có sự cố ghi 0); số đo cả 8 loại = 0 thì không thêm. Không có end_at: mỗi
-phần tử là một số đo, cùng created_at với 6 mảng số đo. Vị trí ngoài 0-4 bỏ qua (apartment_id:
-0 = hành lang chung, 1-4 = căn hộ).
+Mức lấy từ rule_threshold.kiem_tra_rule. MỌI bản tin của vị trí 0-4 có 1 phần tử, kể cả khi cả 8
+nhãn = 0 (An toàn) và bản tin đến trễ, nên 10 mảng khớp 6 mảng số đo theo (vị trí, thời điểm). Không
+có phần tử ở một thời điểm = vị trí không gửi bản tin nào. Không có end_at: mỗi phần tử là một số đo,
+cùng created_at với 6 mảng số đo. Vị trí ngoài 0-4 bỏ qua (apartment_id: 0 = hành lang chung, 1-4 =
+căn hộ).
+
+Luồng sự cố đọc mức từ đây (nhan_vi_tri); biểu đồ lịch sử đọc ở đây và incident_second.
 
 Thêm và xóa định kỳ như 6 mảng số đo (sensor_data_second.py). Worker thức dậy ở các mốc tròn T
 (20 phút: :00, :20, :40 theo đồng hồ):
@@ -22,8 +27,7 @@ Thêm và xóa định kỳ như 6 mảng số đo (sensor_data_second.py). Work
   một câu INSERT unnest(10 mảng); dòng trùng (apartment_id, created_at) bị bỏ qua;
 - XÓA khỏi 10 mảng các phần tử đã gửi có created_at < T - 20 phút (bộ nhớ giữ 20-40 phút).
 received_at do Postgres điền bằng now() lúc nhận lô. INSERT lỗi → phần tử trở lại phần chưa gửi,
-mốc sau gửi lại, không xóa gì. Tắt server → gửi nốt mọi phần tử chưa gửi (trước worker số đo, vì dùng chung kết nối). Khác 6 mảng số đo: không
-bỏ qua mốc khi khung trống, vì phần tử chỉ có khi có sự cố.
+mốc sau gửi lại, không xóa gì. Tắt server → gửi nốt mọi phần tử chưa gửi (trước worker số đo, vì dùng chung kết nối).
 """
 
 from __future__ import annotations
@@ -31,7 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -61,27 +65,35 @@ CAM_BIEN: dict[str, str] = {
 
 
 class MangNhan(NamedTuple):
-    """10 mảng song song cùng độ dài; phần tử i của cả 10 mảng là một số đo có sự cố."""
+    """10 mảng song song cùng độ dài; phần tử i của cả 10 mảng là một bản tin (None = cảm biến lỗi)."""
 
     apartment_id: list[int]
     created_at: list[datetime]
-    temp_threshold: list[int]
-    temp_speed: list[int]
-    smoke_threshold: list[int]
-    smoke_speed: list[int]
-    gas_threshold: list[int]
-    gas_speed: list[int]
-    water_threshold: list[int]
-    water_speed: list[int]
+    temp_threshold: list[int | None]
+    temp_speed: list[int | None]
+    smoke_threshold: list[int | None]
+    smoke_speed: list[int | None]
+    gas_threshold: list[int | None]
+    gas_speed: list[int | None]
+    water_threshold: list[int | None]
+    water_speed: list[int | None]
 
 
 TEN_MANG: tuple[str, ...] = MangNhan._fields
+TEN_NHAN: tuple[str, ...] = TEN_MANG[2:]  # 8 mảng nhãn
+
+Nhan = dict[str, int | None]  # tên mảng nhãn → mức 0-4, None = cảm biến lỗi
 
 
-def tach_nhan(ket_qua_rule: KetQuaRule) -> dict[str, int]:
-    """8 nhãn của một số đo: <cảm biến>_threshold / <cảm biến>_speed → mức 0-4."""
-    nhan: dict[str, int] = {}
+def tach_nhan(ket_qua_rule: KetQuaRule, cam_bien_loi: Iterable[str] = ()) -> Nhan:
+    """8 nhãn của một số đo: <cảm biến>_threshold / <cảm biến>_speed → mức 0-4.
+    cam_bien_loi: cột DuLieuCamBien mà bản tin không có số đo → cả 2 nhãn của cảm biến đó là None."""
+    loi = set(cam_bien_loi)
+    nhan: Nhan = {}
     for ten, cot in CAM_BIEN.items():
+        if cot in loi:
+            nhan[f"{ten}_threshold"] = nhan[f"{ten}_speed"] = None
+            continue
         nhan[f"{ten}_threshold"] = int(ket_qua_rule.muc_threshold_tung_cam_bien.get(cot, 0))
         nhan[f"{ten}_speed"] = int(ket_qua_rule.muc_speed_tung_cam_bien.get(cot, 0))
     return nhan
@@ -123,15 +135,26 @@ class BoDemNhan:
         with self._lock:
             return len(self.created_at)
 
-    def them(self, can_ho: str, created_at: datetime, ket_qua_rule: KetQuaRule) -> bool:
-        """Thêm 1 phần tử nếu ít nhất 1 trong 8 loại có mức >= 1. Trả True nếu đã thêm."""
+    def them(
+        self,
+        can_ho: str,
+        created_at: datetime,
+        ket_qua_rule: KetQuaRule,
+        cam_bien_loi: Iterable[str] = (),
+        *,
+        bo_qua_neu_da_co: bool = False,
+    ) -> bool:
+        """Thêm 1 phần tử cho bản tin của vị trí 0-4, kể cả khi cả 8 nhãn = 0. Trả True nếu đã thêm.
+        bo_qua_neu_da_co: không thêm nếu (vị trí, thời điểm) đã có phần tử (bản tin đến trễ gửi lại)."""
         vi_tri = VI_TRI_HOP_LE.get(str(can_ho))
         if vi_tri is None:
             return False
-        nhan = tach_nhan(ket_qua_rule)
-        if not any(nhan.values()):
-            return False
+        nhan = tach_nhan(ket_qua_rule, cam_bien_loi)
         with self._lock:
+            if bo_qua_neu_da_co and any(
+                v == vi_tri and t == created_at for v, t in zip(self.apartment_id, self.created_at, strict=True)
+            ):
+                return False
             self.apartment_id.append(vi_tri)
             self.created_at.append(created_at)
             for ten, muc in nhan.items():
@@ -143,6 +166,16 @@ class BoDemNhan:
         """Bản sao 10 mảng tại một thời điểm (đọc an toàn khi luồng khác đang thêm)."""
         with self._lock:
             return MangNhan(*(list(getattr(self, ten)) for ten in TEN_MANG))
+
+    def nhan_vi_tri(self, apartment_id: int, tu: datetime, den: datetime) -> dict[datetime, Nhan]:
+        """Nhãn của một vị trí có tu <= created_at <= den, theo thời điểm (chỉ đọc). Thời điểm trùng lấy
+        phần tử thêm trước. Dùng cho luồng sự cố (services/sensor_detection.py)."""
+        with self._lock:
+            ket_qua: dict[datetime, Nhan] = {}
+            for i, (vi_tri, thoi_diem) in enumerate(zip(self.apartment_id, self.created_at, strict=True)):
+                if vi_tri == apartment_id and tu <= thoi_diem <= den and thoi_diem not in ket_qua:
+                    ket_qua[thoi_diem] = {ten: getattr(self, ten)[i] for ten in TEN_NHAN}
+            return ket_qua
 
     def danh_dau_gui(self, moc: datetime) -> MangNhan:
         """Chuyển các phần tử CHƯA gửi có created_at < moc sang đoạn đã gửi; trả bản sao để INSERT."""

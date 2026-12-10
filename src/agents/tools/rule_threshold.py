@@ -189,7 +189,7 @@ _trang_thai: dict[str, _TrangThaiViTri] = {}
 
 
 def xoa_trang_thai() -> None:
-    """Xóa kết quả đã xét của mọi vị trí và 8 mảng nhãn (dùng trong test)."""
+    """Xóa kết quả đã xét của mọi vị trí và 10 mảng nhãn (dùng trong test)."""
     with _khoa:
         _trang_thai.clear()
         lay_bo_dem_nhan().xoa_het()
@@ -331,6 +331,14 @@ def _dong_t2_giu_muc(cac_doan: list[ChuoiSoDo], cot: str, bang: tuple[Dong, ...]
     return dat, tu_doan_truoc
 
 
+def toc_do_tang(so_do: list[tuple[datetime, dict[str, float | None]]], cot: str) -> float | None:
+    """Độ dốc (đơn vị/giây, làm tròn 4 chữ số) của cua_so_t2_giay số đo cuối của cảm biến `cot`, như
+    t2_tung_cam_bien. `so_do`: số đo của một vị trí trong 6 mảng (sensor_data_second.so_do_vi_tri).
+    Chỉ để hiển thị / gửi AI tư vấn, không dùng xét mức. None nếu chưa đủ số đo liên tiếp."""
+    toc_do = _do_doc(_chuoi(so_do, cot), int(get_settings().cua_so_t2_giay))
+    return None if toc_do is None else round(toc_do, 4)
+
+
 def _do_doc(chuoi: ChuoiSoDo, so_luong: int) -> float | None:
     """Độ dốc hồi quy tuyến tính (đơn vị/giây) của `so_luong` số đo cuối, theo timestamp; chỉ để
     hiển thị (t2_tung_cam_bien), không dùng xét mức. None nếu chưa đủ số đo liên tiếp."""
@@ -431,19 +439,23 @@ def kiem_tra_rule(row: DuLieuCamBien) -> KetQuaRule:
     """Xét 1 số đo của 1 vị trí theo T1/T2/T3, trả mức của vị trí.
 
     Số đo phải có sẵn trong 6 mảng song song (xu_ly_dong_cam_bien_realtime thêm trước khi gọi).
-    Mẫu trùng thời điểm dùng cache; mẫu cũ tính tới đúng timestamp đó, không dùng kết quả tương lai
-    và không ghi thêm nhãn hay lùi cache mới nhất.
-    Ít nhất 1 trong 8 loại ở mức Thấp trở lên thì thêm vào 8 mảng nhãn (mang_nhan.py).
+    Mẫu trùng thời điểm dùng cache; mẫu cũ (đến trễ) tính tới đúng timestamp đó, không dùng kết quả
+    tương lai và không lùi cache mới nhất.
+    Mọi bản tin (kể cả An toàn, kể cả đến trễ) có 1 phần tử trong 10 mảng nhãn (mang_nhan.py); cảm
+    biến bản tin không có số đo thì nhãn None. Bản tin trùng thời điểm không thêm lần nữa.
     """
     t = _doc_thoi_gian(row.timestamp)
+    cam_bien_loi = [cot for cot in CAC_COT if getattr(row, cot) is None]
     with _khoa:
         tt = _trang_thai.setdefault(row.can_ho, _TrangThaiViTri())
         if tt.mau_cuoi is not None:
             if t < tt.mau_cuoi:
-                return _tinh(row.can_ho, t)
+                ket_qua = _tinh(row.can_ho, t)
+                lay_bo_dem_nhan().them(row.can_ho, t, ket_qua, cam_bien_loi, bo_qua_neu_da_co=True)
+                return ket_qua
             if t == tt.mau_cuoi and tt.ket_qua_cuoi is not None:
                 return tt.ket_qua_cuoi
         tt.mau_cuoi = t
         tt.ket_qua_cuoi = _tinh(row.can_ho, t)
-        lay_bo_dem_nhan().them(row.can_ho, t, tt.ket_qua_cuoi)
+        lay_bo_dem_nhan().them(row.can_ho, t, tt.ket_qua_cuoi, cam_bien_loi)
         return tt.ket_qua_cuoi

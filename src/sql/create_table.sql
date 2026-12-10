@@ -42,19 +42,19 @@ CREATE TABLE sensor_data_minute (
     date_received     DATE               -- gio Viet Nam; tu received_at muon nhat trong phut
 );
 
--- 1 dong = 1 ban tin cua 1 vi tri co it nhat 1 trong 8 nhan > 0 (backend chi them khi co su co,
--- src/agents/tools/mang_nhan.py). Nhan 0-4: 0 = khong co su co (luu 0, khong NULL), 1 = Thap,
--- 2 = Trung binh, 3 = Cao, 4 = Khan cap. <cam bien>_threshold = duong T1 + T3, <cam bien>_speed = T2 + T3.
+-- 1 dong = 1 ban tin cua 1 vi tri 0-4, ke ca khi ca 8 nhan = 0 (src/agents/tools/mang_nhan.py).
+-- Nhan 0-4: 0 = khong co su co, 1 = Thap, 2 = Trung binh, 3 = Cao, 4 = Khan cap; NULL = cam bien loi
+-- (ban tin khong co so do cua cam bien do). <cam bien>_threshold = duong T1 + T3, <cam bien>_speed = T2 + T3.
 CREATE TABLE incident_second (
     apartment_id    SMALLINT    NOT NULL           , -- 0 = lobby, 1-4 = apartment_id
-    temp_threshold  SMALLINT    NOT NULL DEFAULT 0 ,
-    temp_speed      SMALLINT    NOT NULL DEFAULT 0 ,
-    smoke_threshold SMALLINT    NOT NULL DEFAULT 0 ,
-    smoke_speed     SMALLINT    NOT NULL DEFAULT 0 ,
-    gas_threshold   SMALLINT    NOT NULL DEFAULT 0 ,
-    gas_speed       SMALLINT    NOT NULL DEFAULT 0 ,
-    water_threshold SMALLINT    NOT NULL DEFAULT 0 ,
-    water_speed     SMALLINT    NOT NULL DEFAULT 0 ,
+    temp_threshold  SMALLINT                       ,
+    temp_speed      SMALLINT                       ,
+    smoke_threshold SMALLINT                       ,
+    smoke_speed     SMALLINT                       ,
+    gas_threshold   SMALLINT                       ,
+    gas_speed       SMALLINT                       ,
+    water_threshold SMALLINT                       ,
+    water_speed     SMALLINT                       ,
     created_at      TIMESTAMPTZ NOT NULL           ,
     received_at     TIMESTAMPTZ                      -- Postgres dien now() luc nhan lo
 );

@@ -30,7 +30,8 @@ CHECK          (temp_c_samples >= 0 AND smoke_ppm_samples >= 0
 
 
 -- incident_second: PK (vi tri, thoi diem) chong ghi trung khi backend gui lai lo (INSERT ... ON CONFLICT
--- DO NOTHING). Moi nhan 0-4; dong chi ton tai khi it nhat 1 nhan > 0.
+-- DO NOTHING). Moi nhan 0-4 hoac NULL (cam bien loi; CHECK cho qua NULL); moi ban tin 1 dong, ke ca khi
+-- ca 8 nhan = 0.
 ALTER TABLE    incident_second
 ADD CONSTRAINT pk_incident_second
 PRIMARY KEY    (apartment_id, created_at)                                       ,
@@ -40,10 +41,19 @@ ADD CONSTRAINT ck_incident_second_nhan
 CHECK          (temp_threshold  BETWEEN 0 AND 4 AND temp_speed  BETWEEN 0 AND 4
                 AND smoke_threshold BETWEEN 0 AND 4 AND smoke_speed BETWEEN 0 AND 4
                 AND gas_threshold   BETWEEN 0 AND 4 AND gas_speed   BETWEEN 0 AND 4
-                AND water_threshold BETWEEN 0 AND 4 AND water_speed BETWEEN 0 AND 4) ,
-ADD CONSTRAINT ck_incident_second_co_su_co
-CHECK          (GREATEST(temp_threshold, temp_speed, smoke_threshold, smoke_speed,
-                         gas_threshold, gas_speed, water_threshold, water_speed) > 0) ;
+                AND water_threshold BETWEEN 0 AND 4 AND water_speed BETWEEN 0 AND 4) ;
+
+-- Doi bang da tao truoc 10/12/2026 (chi luu ban tin co su co, nhan NOT NULL DEFAULT 0):
+-- ALTER TABLE incident_second DROP CONSTRAINT ck_incident_second_co_su_co;
+-- ALTER TABLE incident_second
+--   ALTER COLUMN temp_threshold  DROP NOT NULL, ALTER COLUMN temp_threshold  DROP DEFAULT,
+--   ALTER COLUMN temp_speed      DROP NOT NULL, ALTER COLUMN temp_speed      DROP DEFAULT,
+--   ALTER COLUMN smoke_threshold DROP NOT NULL, ALTER COLUMN smoke_threshold DROP DEFAULT,
+--   ALTER COLUMN smoke_speed     DROP NOT NULL, ALTER COLUMN smoke_speed     DROP DEFAULT,
+--   ALTER COLUMN gas_threshold   DROP NOT NULL, ALTER COLUMN gas_threshold   DROP DEFAULT,
+--   ALTER COLUMN gas_speed       DROP NOT NULL, ALTER COLUMN gas_speed       DROP DEFAULT,
+--   ALTER COLUMN water_threshold DROP NOT NULL, ALTER COLUMN water_threshold DROP DEFAULT,
+--   ALTER COLUMN water_speed     DROP NOT NULL, ALTER COLUMN water_speed     DROP DEFAULT;
 
 
 

@@ -12,12 +12,13 @@ phút) không làm sai kết quả. DB lỗi thì trả phần trong RAM, kèm c
 
 Mức cảnh báo của dòng (muc_canh_bao, 0-4): nhãn cao nhất trong 8 nhãn T1/T2/T3 của số đo, tức đúng muc_rule
 bộ phát hiện đã tính lúc nhận (muc_rule = max của 4 cảm biến, mỗi cảm biến = max(threshold, speed)). Dòng gộp
-lấy nhãn cao nhất trong mốc. Nhãn ở incident_second và 10 mảng nhãn trong RAM (agents/tools/mang_nhan.py);
-chỉ số đo có ít nhất 1 nhãn >= 1 mới có dòng nhãn, nên số đo không có nhãn là mức 0 (An toàn). Bảng nhãn giữ
-cùng thời gian với sensor_data_second: mốc chỉ còn trong sensor_data_minute (cũ hơn 00:00 hôm qua) không còn
-nhãn để phân biệt "an toàn" với "đã xóa" → muc_canh_bao = None.
-Giới hạn: nhãn không phân biệt An toàn với "chưa đủ dữ liệu T3"; số đo đến trễ (cũ hơn số đo cuối đã xét)
-không được ghi nhãn (rule_threshold.kiem_tra_rule) nên hiện mức 0.
+lấy nhãn cao nhất trong mốc. Nhãn ở incident_second và 10 mảng nhãn trong RAM (agents/tools/mang_nhan.py):
+mỗi bản tin có 1 dòng nhãn, nhãn null (cảm biến lỗi) bị bỏ qua khi lấy cao nhất. Số đo không có dòng nhãn
+(dữ liệu trước khi 10 mảng ghi mọi bản tin) là mức 0 (An toàn). Bảng nhãn giữ cùng thời gian với
+sensor_data_second: mốc chỉ còn trong sensor_data_minute (cũ hơn 00:00 hôm qua) không còn nhãn để phân biệt
+"an toàn" với "đã xóa" → muc_canh_bao = None.
+Giới hạn: nhãn không phân biệt An toàn với "chưa đủ dữ liệu T3"; cảm biến đang giữ mức khi mất đầu dò có
+nhãn null nên không góp vào mức của dòng.
 
 Dòng từng số đo trùng với số đo vừa nhận trong so_do_gan_nhat (200 số đo mới nhất mỗi vị trí) kèm thêm
 ket_qua_rule đầy đủ, như /telemetry/moi_nhat.
@@ -77,7 +78,7 @@ class KetQuaDb(NamedTuple):
     so_do: SoDo
     # Mốc có số đo trong sensor_data_second: bảng nhãn còn phủ mốc này (cùng lịch xóa).
     moc_co_nhan: set[datetime]
-    # Mốc → nhãn cao nhất trong incident_second (chỉ mốc có nhãn >= 1).
+    # Mốc → nhãn cao nhất trong incident_second (bỏ nhãn null; mốc chỉ có nhãn null thì không có).
     muc: dict[datetime, int]
 
 
@@ -141,7 +142,8 @@ def doc_db(vi_tri: int, tu: datetime, gop_giay: int) -> KetQuaDb:
         dong_nhan = conn.execute(cau_nhan, tham_so).mappings().all()
     so_do = {r["moc"].astimezone(UTC): {ten: _so(r[cot]) for cot, ten in TEN_TRUONG.items()} for r in dong_so_do}
     moc_co_nhan = {r["moc"].astimezone(UTC) for r in dong_so_do if r.get("co_tung_so_do", True)}
-    muc = {r["moc"].astimezone(UTC): int(r["muc"]) for r in dong_nhan}
+    # GREATEST / max bỏ qua NULL; mọi nhãn của mốc đều NULL (cảm biến lỗi) thì muc = NULL → bỏ.
+    muc = {r["moc"].astimezone(UTC): int(r["muc"]) for r in dong_nhan if r["muc"] is not None}
     return KetQuaDb(so_do, moc_co_nhan, muc)
 
 
@@ -165,14 +167,18 @@ def _gop_muc(dich: dict[datetime, int], moc: datetime, muc: int) -> None:
 
 
 def _nhan_trong_bo_nho(vi_tri: int, tu: datetime) -> list[tuple[datetime, int]]:
-    """(thời điểm, nhãn cao nhất) của các số đo có nhãn trong RAM (chưa ghi hoặc vừa ghi incident_second)."""
+    """(thời điểm, nhãn cao nhất) của các số đo có nhãn trong RAM (chưa ghi hoặc vừa ghi incident_second).
+    Nhãn null (cảm biến lỗi) bị bỏ qua; số đo chỉ có nhãn null thì không có mức."""
     mang = lay_bo_dem_nhan().ban_sao()
     cot_nhan = [getattr(mang, cot) for cot in _COT_NHAN]
-    return [
-        (thoi_diem, max(cot[i] for cot in cot_nhan))
-        for i, (vi_tri_i, thoi_diem) in enumerate(zip(mang.apartment_id, mang.created_at, strict=True))
-        if vi_tri_i == vi_tri and thoi_diem >= tu
-    ]
+    ket_qua = []
+    for i, (vi_tri_i, thoi_diem) in enumerate(zip(mang.apartment_id, mang.created_at, strict=True)):
+        if vi_tri_i != vi_tri or thoi_diem < tu:
+            continue
+        nhan = [cot[i] for cot in cot_nhan if cot[i] is not None]
+        if nhan:
+            ket_qua.append((thoi_diem, max(nhan)))
+    return ket_qua
 
 
 def _ket_qua_rule_vua_nhan(can_ho: str) -> dict[datetime, dict[str, Any]]:

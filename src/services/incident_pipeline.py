@@ -1,6 +1,7 @@
 """Luồng sự cố tự động: số đo → phát hiện → mở / gộp sự cố → hết hạn duyệt → phân tích nền.
 
-- Phát hiện: BoPhatHienCamBien (sensor_graph đủ 4 bước), bằng chứng là cửa sổ mẫu gần nhất.
+- Phát hiện: BoPhatHienCamBien đọc mức từ 10 mảng nhãn (không tính lại T1/T2/T3); bằng chứng là các số
+  đo gần nhất trong 6 mảng kèm nhãn từng số đo (services/sensor_detection.py).
 - Chỉ mở sự cố ở mức Cao hoặc Khẩn cấp: Thấp chỉ ghi log; Trung bình thông báo Kỹ thuật BQL và
   cư dân của căn một lần mỗi đợt, qua kênh stub notification_stub (schemas.MucNguyHiem).
 - Gộp theo đợt cảnh báo: mỗi căn một sự cố cho tới khi hết đợt. Sự cố đang chờ được nâng mức
@@ -18,7 +19,7 @@
 
 Trạng thái đợt cảnh báo giữ trong bộ nhớ nên chỉ đúng với một process (giống khoá phiên
 chat ở routes.py). Đợt bắt đầu từ số đo không bình thường đầu tiên (Thấp trở lên) và kết thúc khi số
-đo (đủ 4 đầu dò) bình thường liên tục GIAY_BINH_THUONG_KET_THUC_DOT giây, hoặc số đo của căn ngắt quá
+đo (đủ 4 đầu dò: không nhãn nào null) bình thường liên tục GIAY_BINH_THUONG_KET_THUC_DOT giây, hoặc số đo của căn ngắt quá
 noi_tiep_dot_canh_bao_toi_da_giay. Một số đo bình thường lẻ không kết thúc đợt: mức theo tốc độ
 tăng (T2) chỉ kéo dài vài giây nên mức dao động lên xuống trong cùng một sự việc. Cảnh báo sau khi
 hết đợt mở sự cố mới, không gắn vào sự cố cũ còn chờ duyệt. Vừa khởi động (chưa biết gì về căn) thì
@@ -42,7 +43,6 @@ from pydantic import ValidationError
 from src.agents.evidence_analysis import phan_tich_bang_chung, phan_tich_bang_chung_llm
 from src.agents.tools.llm_advisor import TIMEOUT_EMERGENCY, TIMEOUT_HIGH, incidents_of, llm_advice, mo_ta_ly_do
 from src.agents.tools.notification_stub import gui_thong_bao
-from src.agents.tools.window_buffer import lay_window_buffer
 from src.config import get_settings
 from src.models.schemas import KetQuaBuoc3, ten_vi_tri
 from src.services import incident_advice, incident_store
@@ -53,7 +53,6 @@ logger = logging.getLogger("ai20k.incident_pipeline")
 
 THONG_BAO_CHO_BQL = "BQL quyết định duyệt hoặc từ chối hành động đề xuất. Hết thời gian chờ không được coi là đồng ý."
 _HANG_MUC = {"cao": 1, "khan_cap": 2}
-_COT_SO_DO = ("nhiet_do", "khoi", "gas", "nuoc")
 _SO_LAN_THU_CAP_NHAT = 3
 GIAY_BINH_THUONG_KET_THUC_DOT = 60
 
@@ -89,7 +88,6 @@ def dat_lai_trang_thai() -> None:
     global _bo_phat_hien
     with _khoa_phat_hien:
         _bo_phat_hien = BoPhatHienCamBien()
-        lay_window_buffer().xoa_het()
     _dot_canh_bao.clear()
     _binh_thuong_tu.clear()
 
@@ -205,14 +203,14 @@ async def xu_ly_so_do(sensor_row: dict[str, Any]) -> dict[str, Any]:
         "gas": sensor_row["gas_pct_lel"],
         "nuoc": sensor_row["muc_nuoc_cm"],
     }
-    # sensor_graph chạy asyncio.run riêng → đặt trong thread, không chặn event loop.
+    # Đọc 10 mảng nhãn và 6 mảng số đo (duyệt mảng) → đặt trong thread, không chặn event loop.
     ket_qua = await asyncio.to_thread(_danh_gia, row)
     trang_thai = ket_qua["trang_thai"]
     ket_qua_tra = {"trang_thai": trang_thai, "muc_do": ket_qua.get("muc_do")}
     if trang_thai == "binh_thuong":
-        if any(row[cot] is None for cot in _COT_SO_DO):
-            # Thiếu đầu dò mà phần còn lại bình thường: chưa biết cảm biến đã mất về bình thường chưa, nên
-            # không tính vào chuỗi bình thường (cũng không kéo dài đợt); đợt tự hết sau
+        if not ket_qua.get("du_dau_do", True):
+            # Thiếu đầu dò (nhãn null) mà phần còn lại bình thường: chưa biết cảm biến đã mất về bình thường
+            # chưa, nên không tính vào chuỗi bình thường (cũng không kéo dài đợt); đợt tự hết sau
             # noi_tiep_dot_canh_bao_toi_da_giay.
             _binh_thuong_tu.pop(can_ho, None)
         elif (thoi_gian - _binh_thuong_tu.setdefault(can_ho, thoi_gian)).total_seconds() >= (
@@ -221,7 +219,7 @@ async def xu_ly_so_do(sensor_row: dict[str, Any]) -> dict[str, Any]:
             _dot_canh_bao[can_ho] = None  # bình thường liên tục đủ lâu: hết đợt
         return ket_qua_tra
     if trang_thai not in ("theo_doi", "canh_bao"):
-        return ket_qua_tra  # bản tin cũ / trùng thời điểm: không đổi đợt
+        return ket_qua_tra  # bản tin cũ / trùng thời điểm / chưa có nhãn trong 10 mảng: không đổi đợt
 
     _binh_thuong_tu.pop(can_ho, None)
     if trang_thai == "theo_doi":
