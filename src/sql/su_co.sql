@@ -7,7 +7,8 @@
 --
 -- Chay lai van an toan (IF NOT EXISTS) nhung KHONG sua bang da co. DB tao truoc 2026-12-09 thi chay
 -- them su_co_audit_tu_dong_thuc_thi.sql de CHECK nhan 'tu_dong_thuc_thi'; DB tao truoc 2026-12-10 thi
--- chay su_co_rut_gon.sql de bo cot de_xuat, quyet_dinh, updated_at.
+-- chay su_co_rut_gon.sql de bo cot de_xuat, quyet_dinh, updated_at, va su_co_tach_cot.sql de tach
+-- phien_ban, muc_do, han_duyet_luc khoi phan_tich.
 
 begin;
 
@@ -21,7 +22,14 @@ create table if not exists public.su_co (
         check (trang_thai in ('cho_phe_duyet', 'da_duyet', 'tu_choi')),
     -- Moi mau: thoi_gian, 4 so do, 8 nhan T1/T2/T3; ma can ho chi o cot can_ho.
     bang_chung jsonb not null default '[]'::jsonb,
+    -- Nhan dinh, tu van, lenh, cac moc cua luong duyet (hitl); 3 truong duoi day nam o cot rieng.
     phan_tich jsonb not null default '{}'::jsonb,
+    -- Tang moi lan ghi phan_tich; cap nhat / duyet chi ghi khi phien_ban con bang gia tri da doc.
+    phien_ban integer not null default 1,
+    -- Muc bo phat hien xac dinh; khong doi vi BQL cham phan hoi (muc uu tien o phan_tich.hitl).
+    muc_do text check (muc_do in ('cao', 'khan_cap')),
+    -- Han BQL duyet; null = khong con han (da xu ly qua han).
+    han_duyet_luc timestamptz,
     quyet_dinh_luc timestamptz,
     quyet_dinh_boi text,
     ly_do_quyet_dinh text,

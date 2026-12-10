@@ -15,6 +15,9 @@ create table if not exists su_co (
     trang_thai text not null,
     bang_chung text not null,
     phan_tich text not null,
+    phien_ban integer not null default 1,
+    muc_do text,
+    han_duyet_luc text,
     quyet_dinh_luc text,
     quyet_dinh_boi text,
     ly_do_quyet_dinh text,
@@ -34,8 +37,32 @@ create table if not exists su_co_audit (
 """
 
 _JSON_COLUMNS = ("bang_chung", "phan_tich")
+# Cột ghi khi tạo sự cố (row của incident_store còn có thể kèm khóa khác, vd trong test).
+_COT_TAO = ("can_ho", "trang_thai", "bang_chung", "phan_tich", "phien_ban", "muc_do", "han_duyet_luc")
 # Cột đã bỏ khỏi su_co (như backend/src/sql/su_co_rut_gon.sql); file SQLite tạo trước đó vẫn còn.
 _COT_DA_BO = ("de_xuat", "quyet_dinh", "updated_at")
+# File SQLite tạo trước khi tách cột (như backend/src/sql/su_co_tach_cot.sql): thêm cột, chép giá trị
+# từ phan_tich rồi xóa khỏi phan_tich.
+_TACH_COT = """
+alter table su_co add column phien_ban integer not null default 1;
+alter table su_co add column muc_do text;
+alter table su_co add column han_duyet_luc text;
+update su_co set
+    phien_ban = coalesce(json_extract(phan_tich, '$.phien_ban'), 1),
+    muc_do = json_extract(phan_tich, '$.hitl.muc_do'),
+    han_duyet_luc = json_extract(phan_tich, '$.hitl.han_duyet_luc'),
+    phan_tich = json_remove(phan_tich, '$.phien_ban', '$.hitl.muc_do', '$.hitl.han_duyet_luc');
+"""
+
+
+def _nang_cap(db: sqlite3.Connection) -> None:
+    """Đưa file SQLite tạo bằng schema cũ về schema hiện tại."""
+    co_san = {cot["name"] for cot in db.execute("pragma table_info(su_co)")}
+    for cot in _COT_DA_BO:
+        if cot in co_san:
+            db.execute(f"alter table su_co drop column {cot}")
+    if "phien_ban" not in co_san:
+        db.executescript(_TACH_COT)
 
 
 @contextmanager
@@ -45,10 +72,7 @@ def _connect(path: str) -> Iterator[sqlite3.Connection]:
         db.row_factory = sqlite3.Row
         db.execute("pragma foreign_keys = on")
         db.executescript(SCHEMA)
-        co_san = {cot["name"] for cot in db.execute("pragma table_info(su_co)")}
-        for cot in _COT_DA_BO:
-            if cot in co_san:
-                db.execute(f"alter table su_co drop column {cot}")
+        _nang_cap(db)
         yield db
 
 
@@ -75,14 +99,14 @@ def ghi_audit(path: str, incident_id: int, action: str, actor: str, payload: dic
 
 def create(path: str, row: dict, actor: str, audit: dict | None = None) -> dict:
     with _connect(path) as db:
+        values = {
+            cot: json.dumps(row[cot], ensure_ascii=False) if cot in _JSON_COLUMNS else row[cot]
+            for cot in _COT_TAO
+            if cot in row
+        }
         insert = db.execute(
-            "insert into su_co (can_ho, trang_thai, bang_chung, phan_tich) values (?, ?, ?, ?)",
-            (
-                row["can_ho"],
-                row["trang_thai"],
-                json.dumps(row["bang_chung"], ensure_ascii=False),
-                json.dumps(row["phan_tich"], ensure_ascii=False),
-            ),
+            f"insert into su_co ({', '.join(values)}) values ({', '.join('?' for _ in values)})",
+            tuple(values.values()),
         )
         incident_id = insert.lastrowid
         _audit(db, incident_id, "tao_su_co", actor, audit or {})
@@ -132,18 +156,17 @@ def list_incidents(
 
 
 def list_overdue(path: str, deadline: str, limit: int) -> list[dict]:
-    """Sự cố chờ duyệt có phan_tich.hitl.han_duyet_luc <= deadline (chuỗi ISO cùng dạng), cũ nhất trước."""
+    """Sự cố chờ duyệt có han_duyet_luc <= deadline (chuỗi ISO cùng dạng), cũ nhất trước."""
     with _connect(path) as db:
         rows = db.execute(
-            "select * from su_co where trang_thai = 'cho_phe_duyet'"
-            " and json_extract(phan_tich, '$.hitl.han_duyet_luc') <= ? order by id limit ?",
+            "select * from su_co where trang_thai = 'cho_phe_duyet' and han_duyet_luc <= ? order by id limit ?",
             (deadline, limit),
         )
         return [_serialize(row) for row in rows]
 
 
 def update_pending(path: str, incident_id: int, version: int, patch: dict) -> dict | None:
-    """Cập nhật sự cố đang chờ duyệt nếu phan_tich.phien_ban vẫn bằng `version`.
+    """Cập nhật sự cố đang chờ duyệt nếu cột phien_ban vẫn bằng `version`.
 
     Trả None khi sự cố không còn chờ duyệt hoặc đã bị nơi khác sửa trước (optimistic lock).
     """
@@ -155,7 +178,7 @@ def update_pending(path: str, incident_id: int, version: int, patch: dict) -> di
         if record is None:
             return None
         row = _serialize(record)
-        if int(row["phan_tich"].get("phien_ban") or 0) != version:
+        if row["phien_ban"] != version:
             return None
         _update(db, incident_id, patch)
         return {**row, **patch}

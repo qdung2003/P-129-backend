@@ -4,11 +4,13 @@ Backend là nơi duy nhất giữ service role key; frontend chỉ dùng publish
 cho telemetry. RLS bật trên các bảng su_co/su_co_audit và không mở policy cho anon
 (xem backend/src/sql/su_co.sql).
 
-Dữ liệu luồng duyệt (mức phát hiện, mức ưu tiên, thời hạn duyệt) nằm trong
-phan_tich["hitl"] và phan_tich["phien_ban"] dùng cho cập nhật có kiểm tra phiên bản
-— không cần thêm cột cho bảng su_co. Tư vấn, lệnh tự động, đề xuất và kết quả từng lệnh cũng
-nằm trong phan_tich (incident_advice.py). Bảng không lưu quyet_dinh: approve/reject suy ra từ
-trang_thai (da_duyet/tu_choi). Audit chỉ ghi phần không suy ra được từ tên hành động.
+Trong code, dữ liệu luồng duyệt nằm ở phan_tich: phan_tich["phien_ban"] (cập nhật có kiểm tra
+phiên bản) và phan_tich["hitl"] (mức phát hiện, mức ưu tiên, thời hạn duyệt...). Ba trường được lọc
+hoặc khóa bằng SQL lưu ở cột riêng của su_co: phien_ban, muc_do, han_duyet_luc. Module này tách
+chúng khỏi jsonb khi ghi (_luu_phan_tich) và ghép lại khi đọc (_phan_tich_tho), nên phần còn lại
+của code không đổi. Tư vấn, lệnh tự động, đề xuất và kết quả từng lệnh cũng nằm trong phan_tich
+(incident_advice.py). Bảng không lưu quyet_dinh: approve/reject suy ra từ trang_thai
+(da_duyet/tu_choi). Audit chỉ ghi phần không suy ra được từ tên hành động.
 """
 
 from __future__ import annotations
@@ -200,9 +202,61 @@ def _tom_tat_lai_ban_cu(analysis: dict[str, Any], can_ho: str, bang_chung: list[
             analysis["gioi_han"] = moi["gioi_han"]
 
 
-def _row_to_incident(row: dict[str, Any]) -> dict[str, Any]:
+# Trường của phan_tich["hitl"] lưu ở cột riêng của su_co (phien_ban ở cấp phan_tich).
+_COT_HITL = ("muc_do", "han_duyet_luc")
+
+
+def _iso_utc(gia_tri: str | None) -> str | None:
+    """Thời điểm đọc từ cột timestamptz về đúng dạng code ghi (UTC, đủ 6 chữ số micro giây).
+
+    Postgres bỏ số 0 cuối phần giây, nên chuỗi đọc ra có thể khác chuỗi đã ghi dù cùng thời điểm.
+    """
+    if not gia_tri:
+        return None
+    luc = datetime.fromisoformat(str(gia_tri).replace("Z", "+00:00"))
+    return luc.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _phan_tich_tho(row: dict[str, Any]) -> dict[str, Any]:
+    """phan_tich đầy đủ của một dòng su_co: jsonb ghép lại các cột phien_ban, muc_do, han_duyet_luc.
+
+    Dòng thiếu cột (chỉ chọn vài cột, hoặc bản ghi giả trong test) giữ giá trị đang có trong jsonb.
+    """
     stored = row.get("phan_tich")
-    analysis = dict(stored) if isinstance(stored, dict) else {}
+    phan_tich = dict(stored) if isinstance(stored, dict) else {}
+    if "phien_ban" in row:
+        phan_tich["phien_ban"] = row["phien_ban"]
+    co_cot = [cot for cot in _COT_HITL if cot in row]
+    hitl = phan_tich.get("hitl")
+    if co_cot and (isinstance(hitl, dict) or any(row[cot] is not None for cot in co_cot)):
+        hitl = dict(hitl) if isinstance(hitl, dict) else {}
+        if "muc_do" in row:
+            hitl["muc_do"] = row["muc_do"]
+        if "han_duyet_luc" in row:
+            hitl["han_duyet_luc"] = _iso_utc(row["han_duyet_luc"])
+        phan_tich["hitl"] = hitl
+    return phan_tich
+
+
+def _luu_phan_tich(phan_tich: dict[str, Any]) -> dict[str, Any]:
+    """Phần ghi vào su_co của một phan_tich đầy đủ: phien_ban, muc_do, han_duyet_luc ra cột riêng,
+    phần còn lại vào jsonb. Trường không có trong phan_tich thì không ghi cột đó."""
+    jsonb = dict(phan_tich)
+    cot: dict[str, Any] = {}
+    if "phien_ban" in jsonb:
+        cot["phien_ban"] = int(jsonb.pop("phien_ban"))
+    hitl = jsonb.get("hitl")
+    if isinstance(hitl, dict):
+        hitl = dict(hitl)
+        for ten in _COT_HITL:
+            if ten in hitl:
+                cot[ten] = hitl.pop(ten)
+        jsonb["hitl"] = hitl
+    return {"phan_tich": jsonb, **cot}
+
+
+def _row_to_incident(row: dict[str, Any]) -> dict[str, Any]:
+    analysis = _phan_tich_tho(row)
     _tom_tat_lai_ban_cu(analysis, row["can_ho"], row.get("bang_chung") or [])
     analysis.setdefault("nguon", "local")
     analysis["so_mau"] = max(1, int(analysis.get("so_mau") or 1))
@@ -224,11 +278,6 @@ def _row_to_incident(row: dict[str, Any]) -> dict[str, Any]:
         "qua_han_duyet": bool(hitl.get("qua_han_duyet")),
         "thong_bao_bql": hitl.get("thong_bao_bql"),
     }
-
-
-def _phan_tich_tho(row: dict[str, Any]) -> dict[str, Any]:
-    stored = row.get("phan_tich")
-    return stored if isinstance(stored, dict) else {}
 
 
 def _row_to_decision(row: dict[str, Any]) -> dict[str, Any]:
@@ -282,7 +331,7 @@ async def create_from_evidence(
         "can_ho": can_ho,
         "trang_thai": TRANG_THAI_CHO_DUYET,
         "bang_chung": bang_chung,
-        "phan_tich": phan_tich,
+        **_luu_phan_tich(phan_tich),
     }
     # Lệnh tự chạy ở mức Khẩn cấp lúc mở sự cố ghi luôn vào audit tao_su_co (không có thì du_lieu rỗng);
     # lệnh tự chạy về sau (nâng mức / thêm loại) ghi audit riêng qua ghi_lenh_tu_dong.
@@ -374,7 +423,7 @@ async def update_pending(
     Trả None khi sự cố đã được quyết định hoặc đã bị nơi khác cập nhật trước — người gọi
     đọc lại rồi thử lại nếu cần.
     """
-    patch: dict[str, Any] = {"phan_tich": {**phan_tich, "phien_ban": phien_ban + 1}}
+    patch = _luu_phan_tich({**phan_tich, "phien_ban": phien_ban + 1})
     if bang_chung is not None:
         patch["bang_chung"] = bang_chung
 
@@ -385,8 +434,7 @@ async def update_pending(
     params = {
         "id": f"eq.{su_kien_id}",
         "trang_thai": f"eq.{TRANG_THAI_CHO_DUYET}",
-        # Bản ghi tạo trước khi có phien_ban → khoá này chưa tồn tại.
-        "phan_tich->>phien_ban": f"eq.{phien_ban}" if phien_ban else "is.null",
+        "phien_ban": f"eq.{phien_ban}",
     }
     updated = await _request("PATCH", "su_co", params=params, json=patch, prefer="return=representation")
     return _row_to_incident(updated[0]) if updated else None
@@ -421,12 +469,12 @@ async def list_pending(limit: int = 50, *, can_ho: str | tuple[str, ...] | None 
 
 
 async def list_overdue(now: datetime, limit: int = 200) -> list[dict[str, Any]]:
-    """Sự cố chờ duyệt đã tới hạn duyệt (phan_tich.hitl.han_duyet_luc <= now), cũ nhất trước.
+    """Sự cố chờ duyệt đã tới hạn duyệt (cột han_duyet_luc <= now), cũ nhất trước.
 
     Lọc ngay trong truy vấn: sự cố đã xử lý quá hạn mà BQL chưa quyết định vẫn chờ duyệt nhưng
     han_duyet_luc về None (hoặc sang hạn mới) nên không còn khớp, không chiếm chỗ của sự cố khác.
-    So sánh chuỗi ISO là đúng vì mọi han_duyet_luc ghi cùng một dạng (UTC, micro giây,
-    incident_pipeline._iso).
+    Supabase so sánh thời gian thật (timestamptz); SQLite so sánh chuỗi, đúng vì mọi han_duyet_luc
+    ghi cùng một dạng (UTC, micro giây, incident_pipeline._iso).
     """
     han = now.astimezone(UTC).isoformat(timespec="microseconds")
     if path := _local_path():
@@ -436,7 +484,7 @@ async def list_overdue(now: datetime, limit: int = 200) -> list[dict[str, Any]]:
     params = {
         "select": "*",
         "trang_thai": f"eq.{TRANG_THAI_CHO_DUYET}",
-        "phan_tich->hitl->>han_duyet_luc": f"lte.{han}",
+        "han_duyet_luc": f"lte.{han}",
         "order": "id.asc",
         "limit": str(limit),
     }
@@ -603,10 +651,9 @@ async def decide(
                 # Không chặn duyệt chỉ vì bước kiểm tra phụ lỗi.
                 logger.warning("Không kiểm tra được lệnh vừa chạy của %s: %s", current["can_ho"], exc.detail)
         patch, audit = _decision_patch(current, decision, actor, reason, hanh_dong, recent_rows)
-        phien_ban = int(_phan_tich_tho(current).get("phien_ban") or 0)
         params = {"id": f"eq.{su_kien_id}", "trang_thai": f"eq.{TRANG_THAI_CHO_DUYET}"}
         if "phan_tich" in patch:
-            params["phan_tich->>phien_ban"] = f"eq.{phien_ban}" if phien_ban else "is.null"
+            params["phien_ban"] = f"eq.{_phan_tich_tho(current)['phien_ban']}"
         updated = await _request("PATCH", "su_co", params=params, json=patch, prefer="return=representation")
         if updated:
             await _audit(su_kien_id, action, actor, audit)
@@ -648,11 +695,9 @@ def _decision_patch(
             trang_thai=TRANG_THAI_DA_DUYET,
             ket_qua_thuc_thi=ket_qua,
             ly_do_thuc_thi=ly_do,
-            phan_tich={
-                **phan_tich,
-                "ket_qua_hanh_dong": tung_lenh,
-                "phien_ban": int(phan_tich.get("phien_ban") or 0) + 1,
-            },
+            **_luu_phan_tich(
+                {**phan_tich, "ket_qua_hanh_dong": tung_lenh, "phien_ban": int(phan_tich["phien_ban"]) + 1}
+            ),
         )
         audit.update(
             hanh_dong=[item["ten_hanh_dong"] for item in de_xuat],
