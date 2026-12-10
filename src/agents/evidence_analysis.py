@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 
 def _lay_mau(state):
-    """Chỉ lấy bằng chứng thuộc căn hộ của sự cố."""
+    """Số đo của các mẫu bằng chứng (mọi mẫu đều thuộc căn hộ của sự cố)."""
     return [
         {
             "thoi_gian": item.get("thoi_gian"),
@@ -21,7 +21,6 @@ def _lay_mau(state):
             "nuoc": item.get("nuoc"),
         }
         for item in state.get("bang_chung", [])
-        if item.get("can_ho") == state["can_ho"]
     ]
 
 
@@ -55,7 +54,7 @@ def phan_tich_bang_chung(state):
     }
 
     if not samples:
-        result["nhan_dinh"] = "Chưa có số đo khớp căn hộ của sự cố."
+        result["nhan_dinh"] = "Sự cố chưa có số đo bằng chứng."
         return {"phan_tich": result}
 
     parts = [_mo_ta_cam_bien(samples, key, name, unit) for key, name, unit in _CAM_BIEN]

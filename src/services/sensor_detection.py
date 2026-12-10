@@ -86,13 +86,14 @@ def _ly_do(threshold: dict[str, int], speed: dict[str, int], giu_muc: list[str])
 
 
 def _bang_chung(
-    can_ho: str, so_do: list[tuple[datetime, dict[str, float | None]]], nhan_theo_luc: dict[datetime, Nhan]
+    so_do: list[tuple[datetime, dict[str, float | None]]], nhan_theo_luc: dict[datetime, Nhan]
 ) -> list[dict[str, Any]]:
-    """Mẫu bằng chứng: số đo từ 6 mảng kèm 8 nhãn của đúng thời điểm đó trong 10 mảng."""
+    """Mẫu bằng chứng: số đo từ 6 mảng kèm 8 nhãn của đúng thời điểm đó trong 10 mảng.
+    Không kèm mã căn hộ: bằng chứng chỉ thuộc một căn, đã có ở cột can_ho của sự cố."""
     ket_qua = []
     for luc, gia_tri in so_do:
         nhan = nhan_theo_luc.get(luc) or {}
-        mau: dict[str, Any] = {"can_ho": can_ho, "thoi_gian": luc.isoformat()}
+        mau: dict[str, Any] = {"thoi_gian": luc.isoformat()}
         for khoa, (cot, _) in _COT_BANG_CHUNG.items():
             mau[khoa] = gia_tri[cot]
         for khoa, (_, ten) in _COT_BANG_CHUNG.items():
@@ -193,7 +194,7 @@ class BoPhatHienCamBien:
             nhan_bang_chung = nhan_theo_luc
             if mau and mau[0][0] < timestamp - timedelta(seconds=giu):
                 nhan_bang_chung = bo_dem_nhan.nhan_vi_tri(vi_tri, mau[0][0], timestamp)
-            bang_chung = _bang_chung(can_ho, mau, nhan_bang_chung)
+            bang_chung = _bang_chung(mau, nhan_bang_chung)
 
         return {
             **ket_qua,

@@ -15,14 +15,11 @@ create table if not exists su_co (
     trang_thai text not null,
     bang_chung text not null,
     phan_tich text not null,
-    de_xuat text not null,
-    quyet_dinh text,
     quyet_dinh_luc text,
     quyet_dinh_boi text,
     ly_do_quyet_dinh text,
     ket_qua_thuc_thi text,
-    ly_do_thuc_thi text,
-    updated_at text
+    ly_do_thuc_thi text
 );
 create index if not exists su_co_trang_thai_id on su_co (trang_thai, id desc);
 create index if not exists su_co_can_ho_id on su_co (can_ho, id desc);
@@ -37,6 +34,8 @@ create table if not exists su_co_audit (
 """
 
 _JSON_COLUMNS = ("bang_chung", "phan_tich")
+# Cột đã bỏ khỏi su_co (như backend/src/sql/su_co_rut_gon.sql); file SQLite tạo trước đó vẫn còn.
+_COT_DA_BO = ("de_xuat", "quyet_dinh", "updated_at")
 
 
 @contextmanager
@@ -46,6 +45,10 @@ def _connect(path: str) -> Iterator[sqlite3.Connection]:
         db.row_factory = sqlite3.Row
         db.execute("pragma foreign_keys = on")
         db.executescript(SCHEMA)
+        co_san = {cot["name"] for cot in db.execute("pragma table_info(su_co)")}
+        for cot in _COT_DA_BO:
+            if cot in co_san:
+                db.execute(f"alter table su_co drop column {cot}")
         yield db
 
 
@@ -73,18 +76,16 @@ def ghi_audit(path: str, incident_id: int, action: str, actor: str, payload: dic
 def create(path: str, row: dict, actor: str, audit: dict | None = None) -> dict:
     with _connect(path) as db:
         insert = db.execute(
-            """insert into su_co (can_ho, trang_thai, bang_chung, phan_tich, de_xuat)
-               values (?, ?, ?, ?, ?)""",
+            "insert into su_co (can_ho, trang_thai, bang_chung, phan_tich) values (?, ?, ?, ?)",
             (
                 row["can_ho"],
                 row["trang_thai"],
                 json.dumps(row["bang_chung"], ensure_ascii=False),
                 json.dumps(row["phan_tich"], ensure_ascii=False),
-                row["de_xuat"],
             ),
         )
         incident_id = insert.lastrowid
-        _audit(db, incident_id, "tao_su_co", actor, audit or {"trang_thai": row["trang_thai"]})
+        _audit(db, incident_id, "tao_su_co", actor, audit or {})
         return {"id": incident_id, **row}
 
 

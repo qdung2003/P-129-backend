@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, StringConstraints
 
 
 class Evidence(BaseModel):
-    can_ho: str
+    # Mã căn hộ ở cấp sự cố; sự cố cũ còn can_ho trong từng mẫu thì bị bỏ qua.
     thoi_gian: str
     nhiet_do: float | None = None
     khoi: float | None = None

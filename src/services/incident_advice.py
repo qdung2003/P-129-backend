@@ -28,8 +28,8 @@ from src.agents.tools.llm_advisor import Advice, incidents_of, mo_ta_ly_do, temp
 from src.models.schemas import KetQuaBuoc3, MucNguyHiem, ten_vi_tri
 
 GIAY_BO_QUA_LAP_LAI = 300
-# Sự cố tạo trước khi có danh sách đề xuất: cột de_xuat = "kich_chuong_mo_phong" (chuông mô phỏng
-# của căn hộ), tương ứng lệnh kích chuông khu trong action_policy.
+# Sự cố tạo trước khi có danh sách đề xuất (phan_tich không có hanh_dong_de_xuat) chỉ đề xuất chuông
+# mô phỏng của căn hộ, tương ứng lệnh kích chuông khu trong action_policy.
 HANH_DONG_SU_CO_CU = "kich_chuong_khu"
 DE_XUAT_DA_THAY_DOI = "de_xuat_da_thay_doi"
 

@@ -7,8 +7,8 @@ cho telemetry. RLS bật trên các bảng su_co/su_co_audit và không mở pol
 Dữ liệu luồng duyệt (mức phát hiện, mức ưu tiên, thời hạn duyệt) nằm trong
 phan_tich["hitl"] và phan_tich["phien_ban"] dùng cho cập nhật có kiểm tra phiên bản
 — không cần thêm cột cho bảng su_co. Tư vấn, lệnh tự động, đề xuất và kết quả từng lệnh cũng
-nằm trong phan_tich (incident_advice.py); cột de_xuat chỉ còn chép tên các lệnh đề xuất để đọc
-bằng SQL, sự cố cũ trong cột này là "kich_chuong_mo_phong".
+nằm trong phan_tich (incident_advice.py). Bảng không lưu quyet_dinh: approve/reject suy ra từ
+trang_thai (da_duyet/tu_choi). Audit chỉ ghi phần không suy ra được từ tên hành động.
 """
 
 from __future__ import annotations
@@ -43,6 +43,8 @@ TRANG_THAI_TU_CHOI = "tu_choi"
 # hanh_dong của su_co_audit cho lệnh tự chạy khi sự cố đang chờ được nâng mức / thêm loại
 # (CHECK của su_co_audit nhận giá trị này: backend/src/sql/su_co.sql; DB cũ: su_co_audit_tu_dong_thuc_thi.sql).
 AUDIT_TU_DONG_THUC_THI = "tu_dong_thuc_thi"
+# Quyết định của BQL suy ra từ trạng thái; chờ duyệt → None.
+_QUYET_DINH = {TRANG_THAI_DA_DUYET: "approve", TRANG_THAI_TU_CHOI: "reject"}
 # Mã lỗi 409 khi quyết định không ghi được vì sự cố bị cập nhật liên tục (chưa ghi gì): frontend mở
 # khóa quyết định của tab và cho BQL thử lại, khác 409 "không còn chờ duyệt".
 SU_CO_DANG_CAP_NHAT = "su_co_dang_cap_nhat"
@@ -233,7 +235,7 @@ def _row_to_decision(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "su_kien_id": int(row["id"]),
         "can_ho": row["can_ho"],
-        "quyet_dinh": row["quyet_dinh"],
+        "quyet_dinh": _QUYET_DINH.get(row["trang_thai"]),
         "ly_do_quyet_dinh": row.get("ly_do_quyet_dinh"),
         "ket_qua_thuc_thi": row.get("ket_qua_thuc_thi"),
         "ly_do_thuc_thi": row.get("ly_do_thuc_thi"),
@@ -245,7 +247,7 @@ def _row_to_decision(row: dict[str, Any]) -> dict[str, Any]:
 def _row_to_history(row: dict[str, Any]) -> dict[str, Any]:
     return {
         **_row_to_incident(row),
-        "quyet_dinh": row.get("quyet_dinh"),
+        "quyet_dinh": _QUYET_DINH.get(row["trang_thai"]),
         "quyet_dinh_luc": row.get("quyet_dinh_luc"),
         "quyet_dinh_boi": row.get("quyet_dinh_boi"),
         "ly_do_quyet_dinh": row.get("ly_do_quyet_dinh"),
@@ -253,11 +255,6 @@ def _row_to_history(row: dict[str, Any]) -> dict[str, Any]:
         "ly_do_thuc_thi": row.get("ly_do_thuc_thi"),
         "ket_qua_hanh_dong": ket_qua_hanh_dong_cua(row, _phan_tich_tho(row)),
     }
-
-
-def _cot_de_xuat(phan_tich: dict[str, Any]) -> str:
-    """Giá trị cột de_xuat: tên các lệnh đề xuất, cách nhau bởi dấu phẩy (chỉ để đọc bằng SQL)."""
-    return ",".join(item["ten_hanh_dong"] for item in phan_tich.get("hanh_dong_de_xuat") or [])
 
 
 async def _audit(su_co_id: int, hanh_dong: str, actor: str, du_lieu: dict[str, Any]) -> None:
@@ -286,11 +283,10 @@ async def create_from_evidence(
         "trang_thai": TRANG_THAI_CHO_DUYET,
         "bang_chung": bang_chung,
         "phan_tich": phan_tich,
-        "de_xuat": _cot_de_xuat(phan_tich),
     }
-    # Lệnh tự chạy ở mức Khẩn cấp lúc mở sự cố ghi luôn vào audit tao_su_co; lệnh tự chạy về sau
-    # (nâng mức / thêm loại) ghi audit riêng qua ghi_lenh_tu_dong.
-    audit = {"trang_thai": TRANG_THAI_CHO_DUYET}
+    # Lệnh tự chạy ở mức Khẩn cấp lúc mở sự cố ghi luôn vào audit tao_su_co (không có thì du_lieu rỗng);
+    # lệnh tự chạy về sau (nâng mức / thêm loại) ghi audit riêng qua ghi_lenh_tu_dong.
+    audit: dict[str, Any] = {}
     if phan_tich.get("hanh_dong_tu_dong"):
         audit["hanh_dong_tu_dong"] = phan_tich["hanh_dong_tu_dong"]
     if path := _local_path():
@@ -378,12 +374,9 @@ async def update_pending(
     Trả None khi sự cố đã được quyết định hoặc đã bị nơi khác cập nhật trước — người gọi
     đọc lại rồi thử lại nếu cần.
     """
-    now = datetime.now(UTC).isoformat(timespec="microseconds")
-    patch: dict[str, Any] = {"phan_tich": {**phan_tich, "phien_ban": phien_ban + 1}, "updated_at": now}
+    patch: dict[str, Any] = {"phan_tich": {**phan_tich, "phien_ban": phien_ban + 1}}
     if bang_chung is not None:
         patch["bang_chung"] = bang_chung
-    if "hanh_dong_de_xuat" in phan_tich:
-        patch["de_xuat"] = _cot_de_xuat(phan_tich)
 
     if path := _local_path():
         row = await _local_call(local_incidents.update_pending, path, su_kien_id, phien_ban, patch)
@@ -640,13 +633,9 @@ def _decision_patch(
 ) -> tuple[dict, dict]:
     now_dt = datetime.now(UTC)
     now = now_dt.isoformat(timespec="microseconds")
-    patch: dict[str, Any] = {
-        "quyet_dinh": decision,
-        "quyet_dinh_luc": now,
-        "quyet_dinh_boi": actor,
-        "updated_at": now,
-    }
-    audit: dict[str, Any] = {"quyet_dinh": decision}
+    patch: dict[str, Any] = {"quyet_dinh_luc": now, "quyet_dinh_boi": actor}
+    # Audit không chép lại quyết định (tên hành động dong_y/tu_choi đã nói) và không ghi khóa rỗng.
+    audit: dict[str, Any] = {}
 
     if decision == "approve":
         phan_tich = _phan_tich_tho(row)
@@ -665,11 +654,15 @@ def _decision_patch(
                 "phien_ban": int(phan_tich.get("phien_ban") or 0) + 1,
             },
         )
-        audit.update(hanh_dong=[item["ten_hanh_dong"] for item in de_xuat], ket_qua_hanh_dong=tung_lenh)
+        audit.update(
+            hanh_dong=[item["ten_hanh_dong"] for item in de_xuat],
+            ket_qua_hanh_dong=tung_lenh,
+            ket_qua_thuc_thi=ket_qua,
+            ly_do_thuc_thi=ly_do,
+        )
     else:
         patch.update(trang_thai=TRANG_THAI_TU_CHOI, ket_qua_thuc_thi=None, ly_do_thuc_thi=None)
 
-    audit.update(ket_qua_thuc_thi=patch["ket_qua_thuc_thi"], ly_do_thuc_thi=patch["ly_do_thuc_thi"])
     # Lưu lý do quyết định do BQL cung cấp; timeout không tạo quyết định đồng ý.
     if reason is not None:
         patch["ly_do_quyet_dinh"] = reason
