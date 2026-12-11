@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     # Bật phân tích bằng chứng bằng LLM (cần OPENAI_API_KEY, chỉ BQL thấy).
     # Tư vấn Bước 4 của graph SC-04 (llm_advisor.py) không dùng cờ này.
     incident_analysis_llm: bool = False
+    # latest_telemetry chỉ đọc số đo MQTT trong RAM, không đọc sensor_data_second trên Supabase.
+    telemetry_mqtt_only: bool = False
 
     @property
     def incident_wait_seconds(self) -> int:

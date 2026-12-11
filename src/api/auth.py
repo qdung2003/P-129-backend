@@ -234,7 +234,7 @@ async def login_by_username(request: Request, response: Response) -> LoginTokens
         raise HTTPException(400, detail="invalid_credentials")
 
     # Mật khẩu do Supabase Auth kiểm (băm + giới hạn tần suất phía Supabase) —
-    # backend KHÔNG đọc/so sánh mật khẩu từ bảng nào. Luồng (backend/src/sql/users.sql):
+    # backend KHÔNG đọc/so sánh mật khẩu từ bảng nào. Luồng (bảng users và hàm tra cứu: backend/src/sql/):
     # username → email (RPC chỉ service_role gọi được) → password grant → hồ sơ.
     login_name = credentials.username.lower()
     try:
@@ -281,7 +281,7 @@ async def login_by_username(request: Request, response: Response) -> LoginTokens
 
 
 async def _lookup_profile(client: httpx.AsyncClient, auth_user_id: str) -> dict:
-    """Hồ sơ public.users đã được quản trị viên liên kết qua auth_user_id (backend/src/sql/users.sql).
+    """Hồ sơ public.users đã được quản trị viên liên kết qua auth_user_id (backend/src/sql/create_table.sql).
 
     Trả {} khi không có hoặc có nhiều hơn một hồ sơ cho cùng tài khoản.
     """

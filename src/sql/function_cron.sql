@@ -1,6 +1,8 @@
--- 4. Ham gop theo phut + job pg_cron. Chay sau alter_table.sql (ON CONFLICT can khoa chinh
---    pk_sensor_data_minute).
+-- 3. Ham + job pg_cron. Chay sau alter_table.sql (ON CONFLICT cua ham gop phut can khoa chinh
+--    pk_sensor_data_minute; ham su co can bang va khoa da tao).
 
+
+-- ===== So do cam bien =====
 -- Moi ngay luc 00:00 gio Viet Nam, theo NGAY TRON (gio Viet Nam). T = 00:00 hom nay:
 -- 1. Hom qua [T - 1 ngay, T) khong co so do nao thi bo qua ca lan nay (khong them, khong xoa).
 --    Truoc 08/12/2026 dieu kien la "phut 00:00 hom qua khong co so do": may demo khong chay luc nua
@@ -136,3 +138,250 @@ $$;
 
 SELECT cron.schedule('incident_second_giu_1_ngay', '0 17 * * *',
                      'SELECT public.incident_second_xoa()');
+
+
+-- ===== Su co HITL: ham ghi / doc (PostgREST /rpc) =====
+-- Ghi incident + bang con + dong audit cua lenh tu chay trong MOT giao dich qua incident_create /
+-- incident_update_pending (tao, cap nhat su co dang cho, quyet dinh cua BQL). Chi service role goi duoc cac ham.
+
+-- Ban ghi incident kem bang con, cung dang GET select=<cot>,evidence(*),analysis(*),command(*),incident_type(*),
+-- guidance(*),detection_reason(*),audit(*) cua PostgREST: analysis la object hoac NULL, audit la mang theo audit_id,
+-- cac bang con khac la mang theo position.
+CREATE OR REPLACE FUNCTION public.incident_full(p_id BIGINT)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $$
+    SELECT to_jsonb(i) || jsonb_build_object(
+        'evidence', coalesce(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.position)
+             FROM   public.evidence AS t WHERE t.incident_id = i.id), '[]'::JSONB),
+        'analysis',
+            (SELECT to_jsonb(t) FROM public.analysis AS t WHERE t.incident_id = i.id),
+        'command', coalesce(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.position)
+             FROM   public.command AS t WHERE t.incident_id = i.id), '[]'::JSONB),
+        'incident_type', coalesce(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.position)
+             FROM   public.incident_type AS t WHERE t.incident_id = i.id), '[]'::JSONB),
+        'guidance', coalesce(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.position)
+             FROM   public.guidance AS t WHERE t.incident_id = i.id), '[]'::JSONB),
+        'detection_reason', coalesce(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.position)
+             FROM   public.detection_reason AS t WHERE t.incident_id = i.id), '[]'::JSONB),
+        'audit', coalesce(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.audit_id)
+             FROM   public.audit AS t WHERE t.incident_id = i.id), '[]'::JSONB))
+    FROM   public.incident AS i
+    WHERE  i.id = p_id;
+$$;
+
+-- Thay toan bo dong cua bang con co khoa trong p_children (khoa = ten bang, gia tri = mang dong, khoa = ten cot,
+-- khong can incident_id; analysis la mang 1 dong). Bang khong co khoa thi giu nguyen.
+CREATE OR REPLACE FUNCTION public.incident_replace_children(p_id BIGINT, p_children JSONB)
+RETURNS VOID
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+    IF p_children ? 'evidence' THEN
+        DELETE FROM public.evidence WHERE incident_id = p_id;
+        INSERT INTO public.evidence
+               (incident_id, position, recorded_at, temp_c, smoke_ppm, gas_lel, water_cm,
+                temp_threshold, temp_speed, smoke_threshold, smoke_speed,
+                gas_threshold, gas_speed, water_threshold, water_speed)
+        SELECT p_id, r.position, r.recorded_at, r.temp_c, r.smoke_ppm, r.gas_lel, r.water_cm,
+               r.temp_threshold, r.temp_speed, r.smoke_threshold, r.smoke_speed,
+               r.gas_threshold, r.gas_speed, r.water_threshold, r.water_speed
+        FROM   jsonb_populate_recordset(NULL::public.evidence, p_children -> 'evidence') AS r;
+    END IF;
+
+    IF p_children ? 'analysis' THEN
+        DELETE FROM public.analysis WHERE incident_id = p_id;
+        INSERT INTO public.analysis
+               (incident_id, source, summary, base_summary, anomaly, wait_seconds, escalated_at,
+                manager_notice, advice_source, explanation)
+        SELECT p_id, r.source, r.summary, r.base_summary, r.anomaly, r.wait_seconds, r.escalated_at,
+               r.manager_notice, r.advice_source, r.explanation
+        FROM   jsonb_populate_recordset(NULL::public.analysis, p_children -> 'analysis') AS r;
+    END IF;
+
+    IF p_children ? 'command' THEN
+        DELETE FROM public.command WHERE incident_id = p_id;
+        INSERT INTO public.command
+               (incident_id, position, action_name, reason, result, result_reason, executed_at)
+        SELECT p_id, r.position, r.action_name, r.reason, r.result, r.result_reason, r.executed_at
+        FROM   jsonb_populate_recordset(NULL::public.command, p_children -> 'command') AS r;
+    END IF;
+
+    IF p_children ? 'incident_type' THEN
+        DELETE FROM public.incident_type WHERE incident_id = p_id;
+        INSERT INTO public.incident_type (incident_id, position, type)
+        SELECT p_id, r.position, r.type
+        FROM   jsonb_populate_recordset(NULL::public.incident_type, p_children -> 'incident_type') AS r;
+    END IF;
+
+    IF p_children ? 'guidance' THEN
+        DELETE FROM public.guidance WHERE incident_id = p_id;
+        INSERT INTO public.guidance (incident_id, position, kind, content)
+        SELECT p_id, r.position, r.kind, r.content
+        FROM   jsonb_populate_recordset(NULL::public.guidance, p_children -> 'guidance') AS r;
+    END IF;
+
+    IF p_children ? 'detection_reason' THEN
+        DELETE FROM public.detection_reason WHERE incident_id = p_id;
+        INSERT INTO public.detection_reason (incident_id, position, sensor, rule, level)
+        SELECT p_id, r.position, r.sensor, r.rule, r.level
+        FROM   jsonb_populate_recordset(NULL::public.detection_reason, p_children -> 'detection_reason') AS r;
+    END IF;
+END;
+$$;
+
+-- Them dong audit cho lenh tu chay (khong thay dong cu), moi lenh mot dong, giu thu tu: p_rows la mang dong, khoa =
+-- ten cot (action, cause, action_name, result, reason, executed_at), khong can incident_id. Goi trong cung giao dich
+-- voi incident_create / incident_update_pending.
+CREATE OR REPLACE FUNCTION public.audit_append(p_id BIGINT, p_rows JSONB)
+RETURNS VOID
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+    INSERT INTO public.audit (incident_id, action, cause, action_name, result, reason, executed_at)
+    SELECT p_id, r.action, r.cause, r.action_name, r.result, r.reason, r.executed_at
+    FROM   jsonb_populate_recordset(NULL::public.audit, p_rows) WITH ORDINALITY AS r
+    ORDER  BY r.ordinality;
+END;
+$$;
+
+-- Tao su co cho duyet kem bang con va dong audit tao_su_co (p_children ? 'audit', moi lenh tu chay luc mo mot dong).
+-- p_incident: cot apartment_id, status, version, severity, review_deadline (thieu cot thi lay mac dinh / NULL).
+CREATE OR REPLACE FUNCTION public.incident_create(p_incident JSONB, p_children JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+DECLARE
+    v_id BIGINT;
+BEGIN
+    INSERT INTO public.incident (apartment_id, status, version, severity, review_deadline)
+    VALUES (p_incident ->> 'apartment_id',
+            coalesce(p_incident ->> 'status', 'cho_phe_duyet'),
+            coalesce((p_incident ->> 'version')::INTEGER, 1),
+            p_incident ->> 'severity',
+            (p_incident ->> 'review_deadline')::TIMESTAMPTZ)
+    RETURNING id INTO v_id;
+    PERFORM public.incident_replace_children(v_id, coalesce(p_children, '{}'::JSONB));
+    IF p_children ? 'audit' THEN
+        PERFORM public.audit_append(v_id, p_children -> 'audit');
+    END IF;
+    RETURN public.incident_full(v_id);
+END;
+$$;
+
+-- Cap nhat su co con cho duyet (luong su co, hoac quyet dinh cua BQL) neu version van bang p_version
+-- (optimistic lock; NULL = khong kiem tra, vd tu choi). p_patch: cot nao co khoa thi ghi; p_children: nhu
+-- incident_replace_children (NULL = giu moi bang con), khoa 'audit' = dong audit tu_dong_thuc_thi them vao
+-- (audit_append). Tra NULL khi su co khong con cho duyet hoac da bi noi khac sua truoc.
+CREATE OR REPLACE FUNCTION public.incident_update_pending(
+    p_id BIGINT, p_version INTEGER, p_patch JSONB, p_children JSONB DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+    UPDATE public.incident AS i
+    SET    status           = CASE WHEN p_patch ? 'status' THEN p_patch ->> 'status' ELSE i.status END,
+           version          = CASE WHEN p_patch ? 'version' THEN (p_patch ->> 'version')::INTEGER ELSE i.version END,
+           severity         = CASE WHEN p_patch ? 'severity' THEN p_patch ->> 'severity' ELSE i.severity END,
+           review_deadline  = CASE WHEN p_patch ? 'review_deadline'
+                                   THEN (p_patch ->> 'review_deadline')::TIMESTAMPTZ ELSE i.review_deadline END,
+           decided_at       = CASE WHEN p_patch ? 'decided_at'
+                                   THEN (p_patch ->> 'decided_at')::TIMESTAMPTZ ELSE i.decided_at END,
+           decided_by       = CASE WHEN p_patch ? 'decided_by' THEN p_patch ->> 'decided_by' ELSE i.decided_by END,
+           decision_reason  = CASE WHEN p_patch ? 'decision_reason'
+                                   THEN p_patch ->> 'decision_reason' ELSE i.decision_reason END,
+           execution_result = CASE WHEN p_patch ? 'execution_result'
+                                   THEN p_patch ->> 'execution_result' ELSE i.execution_result END,
+           execution_reason = CASE WHEN p_patch ? 'execution_reason'
+                                   THEN p_patch ->> 'execution_reason' ELSE i.execution_reason END
+    WHERE  i.id = p_id
+      AND  i.status = 'cho_phe_duyet'
+      AND  (p_version IS NULL OR i.version = p_version);
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    IF p_children IS NOT NULL THEN
+        PERFORM public.incident_replace_children(p_id, p_children);
+        IF p_children ? 'audit' THEN
+            PERFORM public.audit_append(p_id, p_children -> 'audit');
+        END IF;
+    END IF;
+    RETURN public.incident_full(p_id);
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.incident_full(BIGINT),
+                           public.incident_replace_children(BIGINT, JSONB),
+                           public.audit_append(BIGINT, JSONB),
+                           public.incident_create(JSONB, JSONB),
+                           public.incident_update_pending(BIGINT, INTEGER, JSONB, JSONB)
+FROM   PUBLIC, anon, authenticated;
+GRANT  EXECUTE ON FUNCTION public.incident_full(BIGINT),
+                           public.incident_replace_children(BIGINT, JSONB),
+                           public.audit_append(BIGINT, JSONB),
+                           public.incident_create(JSONB, JSONB),
+                           public.incident_update_pending(BIGINT, INTEGER, JSONB, JSONB)
+TO     service_role;
+
+
+-- ===== Nguoi dung =====
+-- Ten dang nhap -> email Auth. Khong phan biet hoa thuong; trung ten o nhieu tai khoan thi tra NULL.
+CREATE OR REPLACE FUNCTION public.sentineliot_email_for_login_name(login_name TEXT)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+    WITH identities AS (
+        SELECT DISTINCT u.auth_user_id
+        FROM   public.users AS u
+        WHERE  lower(btrim(u.username::TEXT)) = lower(btrim(login_name))
+          AND  btrim(login_name) <> ''
+          AND  u.auth_user_id IS NOT NULL
+    ),
+    matching_account AS (
+        SELECT i.auth_user_id
+        FROM   identities AS i
+        WHERE  (SELECT count(*) FROM identities) = 1
+    )
+    SELECT a.email
+    FROM   matching_account AS m
+    JOIN   auth.users AS a ON a.id = m.auth_user_id;
+$$;
+
+REVOKE ALL     ON FUNCTION public.sentineliot_email_for_login_name(TEXT) FROM PUBLIC, anon, authenticated;
+GRANT  EXECUTE ON FUNCTION public.sentineliot_email_for_login_name(TEXT) TO   service_role;
+
+-- Ho so cua chinh nguoi dang dang nhap. Hien backend/frontend khong goi ham nay.
+CREATE OR REPLACE FUNCTION public.sentineliot_my_user_profile()
+RETURNS TABLE (username TEXT, role TEXT, apartment TEXT)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+    SELECT u.username::TEXT, u.role::TEXT, u.apartment::TEXT
+    FROM   public.users AS u
+    WHERE  u.auth_user_id = (SELECT auth.uid());
+$$;
+
+REVOKE ALL     ON FUNCTION public.sentineliot_my_user_profile() FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION public.sentineliot_my_user_profile() TO   authenticated, service_role;
+
+
+-- PostgREST nap lai danh sach bang / ham de /rpc va select bang con thay ngay.
+NOTIFY pgrst, 'reload schema';

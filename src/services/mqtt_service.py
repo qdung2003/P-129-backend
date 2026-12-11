@@ -70,13 +70,17 @@ def phan_tich_chi_tiet_don_cam_bien(
     danh_sach_cam_bien = {}
     for cot, (ten, don_vi) in _CAM_BIEN_HIEN_THI.items():
         muc = MucNguyHiem(ket_qua_rule.muc_tung_cam_bien.get(cot, MucNguyHiem.AN_TOAN))
+        value = getattr(row, cot)
+        missing = value is None
         danh_sach_cam_bien[cot] = {
             "ten_tieng_viet": ten,
-            "gia_tri": getattr(row, cot),
+            "gia_tri": value,
             "don_vi": don_vi,
             "toc_do_tang_moi_giay": ket_qua_rule.t2_tung_cam_bien.get(cot),  # T2, None nếu chưa đủ dữ liệu
             "bat_thuong": muc >= MucNguyHiem.THAP,
             "muc_do": muc.name,
+            "thieu_du_lieu": missing,
+            "trang_thai_du_lieu": "thieu_du_lieu" if missing else "co_so_do",
         }
 
     cac_cam_bien_vuot_nguong = [

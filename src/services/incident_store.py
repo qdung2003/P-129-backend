@@ -2,11 +2,11 @@
 
 Backend là nơi duy nhất giữ service role key; frontend chỉ dùng publishable key
 cho telemetry. Sự cố lưu ở bảng incident, audit ở bảng audit; RLS bật trên cả hai và không mở
-policy cho anon (xem backend/src/sql/incident.sql). Bảng cũ su_co / su_co_audit giữ nguyên trên
+policy cho anon (xem backend/src/sql/alter_table.sql). Bảng cũ su_co / su_co_audit giữ nguyên trên
 Supabase nhưng code không đọc/ghi.
 
 Tên cột của incident / audit và 6 bảng con (evidence, analysis, command, incident_type, guidance, detection_reason)
-là tiếng Anh (backend/src/sql/incident.sql, incident_bang_con.sql); không bảng nào có cột jsonb hay mảng.
+là tiếng Anh (backend/src/sql/create_table.sql); không bảng nào có cột jsonb hay mảng.
 Chỉ bản ghi thô (row) trong module này, local_incidents và incident_tables dùng tên cột; _row_to_incident /
 _row_to_decision / _row_to_history đổi sang tên tiếng Việt của API mà luồng sự cố và frontend dùng.
 
@@ -67,7 +67,7 @@ TRANG_THAI_DA_DUYET = "da_duyet"
 TRANG_THAI_TU_CHOI = "tu_choi"
 # Bảng Supabase (PostgREST) của kho sự cố; SQLite local dùng cùng tên (local_incidents.py).
 BANG_INCIDENT = "incident"
-# Hàm Postgres ghi incident + bảng con + dòng audit trong một giao dịch (backend/src/sql/incident_bang_con.sql).
+# Hàm Postgres ghi incident + bảng con + dòng audit trong một giao dịch (backend/src/sql/function_cron.sql).
 HAM_TAO = "rpc/incident_create"
 HAM_CAP_NHAT_CHO_DUYET = "rpc/incident_update_pending"
 # Đọc sự cố kèm mọi bảng con và audit (PostgREST nhúng theo khóa ngoại incident_id).
@@ -75,7 +75,7 @@ _CHON_DAY_DU = ",".join([*COT_INCIDENT, *(f"{bang.ten}(*)" for bang in BANG_SU_C
 # Đủ để biết lệnh nào vừa chạy (incident_advice.hanh_dong_da_chay): tên, kết quả, lúc của lệnh duyệt và lệnh tự chạy.
 _COT_LENH_DA_CHAY = "action_name,result,executed_at"
 _CHON_LENH_DA_CHAY = f"id,{LENH.ten}(position,{_COT_LENH_DA_CHAY}),{TEN_AUDIT}(audit_id,{_COT_LENH_DA_CHAY})"
-# Cột action của audit (CHECK trong backend/src/sql/incident.sql): lệnh tự chạy lúc mở sự cố / lúc sự cố đang chờ
+# Cột action của audit (CHECK trong backend/src/sql/alter_table.sql): lệnh tự chạy lúc mở sự cố / lúc sự cố đang chờ
 # được nâng mức hoặc thêm loại.
 AUDIT_TAO_SU_CO = "tao_su_co"
 AUDIT_TU_DONG_THUC_THI = "tu_dong_thuc_thi"
@@ -205,7 +205,7 @@ async def _request(
         if response.status_code == 404 and path in {BANG_INCIDENT, HAM_TAO, HAM_CAP_NHAT_CHO_DUYET}:
             raise SupabaseStoreError(
                 503,
-                "Bảng / hàm Supabase chưa tồn tại. Chạy backend/src/sql/incident.sql rồi incident_bang_con.sql.",
+                "Bảng / hàm Supabase chưa tồn tại. Chạy backend/src/sql/create_table.sql → alter_table.sql → function_cron.sql.",
             )
         raise SupabaseStoreError(502, f"Supabase trả HTTP {response.status_code}: {detail}")
 
@@ -501,6 +501,8 @@ async def list_history(
 async def latest_telemetry(
     apartment: str | None = "1", limit: int = 1, *, prefix: str | None = None
 ) -> list[dict[str, Any]]:
+    if get_settings().telemetry_mqtt_only:
+        return so_do_gan_nhat.moi_nhat(apartment, limit, prefix=prefix)
     # Số đo MQTT vừa nhận nằm trong RAM; chưa có (vd. backend vừa khởi động hoặc không bật MQTT)
     # thì đọc sensor_data_second trên Supabase — bảng này ghi theo khung 20 phút nên có thể trễ.
     trong_ram = so_do_gan_nhat.moi_nhat(apartment, limit, prefix=prefix)

@@ -207,7 +207,7 @@ async def _xu_ly_muc_khan_cap(state: AgentState, kq3: KetQuaBuoc3, noi_dung: str
                 )
             )
             log.warning(
-                "[KHẨN_CẤP] TỰ ĐỘNG thực thi '%s' cho căn hộ %s, loại sự cố=%s (bỏ qua HITL)",
+                "[KHẨN_CẤP MÔ PHỎNG] Hành động=%s, căn hộ=%s, loại sự cố=%s",
                 ten,
                 kq3.can_ho,
                 incidents,
@@ -221,7 +221,12 @@ async def _xu_ly_muc_khan_cap(state: AgentState, kq3: KetQuaBuoc3, noi_dung: str
         da_tu_dong=[h.ten_hanh_dong for h in da_tu_dong],
     )
     adv = base
-    de_xuat: list[tuple[str, str]] = []
+    de_xuat: list[tuple[str, str]] = [
+        (
+            "kich_chuong_toan_khu_mo_phong",
+            "Sự cố Khẩn cấp: đề xuất bật chuông toàn khu, chờ BQL phê duyệt.",
+        )
+    ]
     if adv_llm is not None:
         adv = adv_llm
         gui_thong_bao(
@@ -236,7 +241,12 @@ async def _xu_ly_muc_khan_cap(state: AgentState, kq3: KetQuaBuoc3, noi_dung: str
             "KHAN_CAP",
             kq3.can_ho,
         )
-        de_xuat = adv.actions
+        da_chay = {hd.ten_hanh_dong for hd in da_tu_dong}
+        de_xuat.extend(
+            (ten, ly_do)
+            for ten, ly_do in adv.actions
+            if is_known(ten) and ten not in da_chay
+        )
 
     yeu_cau = _tao_yeu_cau(state, kq3, MucNguyHiem.KHAN_CAP, de_xuat, adv) if de_xuat else None
     return _ket_qua(

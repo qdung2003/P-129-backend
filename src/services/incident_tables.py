@@ -1,10 +1,10 @@
 """Sáu bảng con của incident và các cột lệnh của audit; không bảng nào có cột jsonb hay mảng (mỗi ô một giá trị).
 
-Supabase: backend/src/sql/incident_bang_con.sql (audit: incident.sql); SQLite local cùng tên (local_incidents.py
+Supabase: backend/src/sql/create_table.sql (cột), alter_table.sql (khóa, CHECK); SQLite local cùng tên (local_incidents.py
 dựng bảng từ các BangCon dưới đây). Cột jsonb danh sách lệnh cũ (analysis.suggested_actions / execution_actions,
-audit.auto_actions) chuyển sang command / cột của audit: incident_tach_lenh.sql. 4 cột danh sách cũ của analysis
+audit.auto_actions) chuyển sang command / cột của audit. 4 cột danh sách cũ của analysis
 (incident_types, resident_guidance, extra_guidance, detection_reason) chuyển sang incident_type / guidance /
-detection_reason: incident_tach_danh_sach.sql.
+detection_reason. Supabase đã chuyển cả hai ngày 2026-12-11.
 
     Bảng       Dòng                                       Nguồn trong code (khóa tiếng Việt)
     evidence   mỗi mẫu bằng chứng một dòng (incident_id,  bang_chung

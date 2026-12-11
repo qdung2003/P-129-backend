@@ -11,9 +11,12 @@ Thêm hành động mới    : thêm 1 dòng _a(...) trong ACTIONS.
 Đổi chính sách        : chỉ sửa ACTIONS; tests/test_agents/test_action_policy.py khoá
                         bảng hiện tại để mọi thay đổi phải được xác nhận có chủ ý.
 
-Chính sách này (theo nhánh feature/anomaly-detection, chọn ngày 04/12/2026) RỘNG HƠN ghi
-chú BTC cũ "chỉ đóng van gas + kích chuông của khu, chỉ khi chạm ngưỡng tính mạng": tự chạy
-ở mọi mức KHAN_CAP, và ngập nước tự đóng van nước khu.
+Chính sách hành động mô phỏng cho cảnh báo/HITL.
+
+Khẩn cấp: tự bật chuông khu vực; cháy/gas đóng van gas,
+ngập/rò nước đóng van nước. Chưa rõ loại: chỉ chuông khu vực.
+Chuông toàn khu và hành động khác phải chờ BQL duyệt.
+Timeout không cấp quyền thực thi.
 
 NGUYÊN TẮC CHỌN `auto` (do người thiết kế đặt ra, KHÔNG phải quy định của BTC):
   P1. Chỉ hành động phạm vi KHU (1 căn hộ).
@@ -76,12 +79,31 @@ def _a(name: str, desc: str, relevant: Iterable[str], auto: Iterable[str] = ()) 
 ACTIONS: dict[str, Action] = {
     a.name: a
     for a in (
-        #   name                      mô tả                              relevant              auto
-        _a("kich_chuong_khu", "kích chuông báo động của khu", (FIRE, GAS, FLOOD), (FIRE, GAS, FLOOD)),
-        _a("dong_van_gas_khu", "đóng van gas của khu", (FIRE, GAS, FLOOD), (FIRE, GAS)),
-        _a("dong_van_nuoc_khu", "đóng van nước của khu", (FLOOD,), (FLOOD,)),
-        _a("ngat_dien_khu", "ngắt điện của khu", (FIRE, FLOOD), ()),
-        _a("kich_quat_thong_gio_khu", "kích quạt thông gió của khu", (FIRE,), ()),
+        _a(
+            "kich_chuong_khu",
+            "kích chuông báo động khu vực",
+            (FIRE, GAS, FLOOD),
+            (FIRE, GAS, FLOOD),
+        ),
+        _a(
+            "kich_chuong_toan_khu_mo_phong",
+            "mô phỏng kích chuông toàn khu sau khi BQL duyệt",
+            (FIRE, GAS, FLOOD),
+        ),
+        _a(
+            "dong_van_gas_khu",
+            "đóng van gas của khu",
+            (FIRE, GAS, FLOOD),
+            (FIRE, GAS),
+        ),
+        _a(
+            "dong_van_nuoc_khu",
+            "đóng van nước của khu",
+            (FLOOD,),
+            (FLOOD,),
+        ),
+        _a("ngat_dien_khu", "ngắt điện của khu", (FIRE, FLOOD)),
+        _a("kich_quat_thong_gio_khu", "kích quạt thông gió của khu", (FIRE,)),
     )
 }
 
@@ -109,12 +131,14 @@ def detect_incidents(texts: Iterable[str]) -> list[str]:
 
 
 def auto_actions(incidents: Iterable[str]) -> frozenset[str]:
-    """Hành động được tự chạy ở KHAN_CAP cho các loại sự cố đã nhận ra. Không nhận ra loại
-    nào -> hợp của mọi hành động auto (thà khóa thừa một van còn hơn bỏ sót khi phân loại
-    thất bại)."""
-    inc = set(incidents)
+    """Chọn hành động tự động theo loại sự cố đã nhận diện.
+
+    Chưa nhận diện được loại: chỉ chuông khu vực, không tự đóng van.
+    Hàm can_auto kiểm tra thêm điều kiện mức Khẩn cấp.
+    """
+    inc = set(incidents) & set(INCIDENTS)
     if not inc:
-        return HANH_DONG_TU_DONG_CHO_PHEP
+        return frozenset({"kich_chuong_khu"})
     return frozenset(a.name for a in ACTIONS.values() if a.auto & inc)
 
 

@@ -220,7 +220,7 @@ def ap_dung_tu_van_llm(
 def hanh_dong_da_chay(rows: Iterable[dict[str, Any]], since: datetime) -> set[str]:
     """Lệnh đã thực thi (tự động hoặc được duyệt) từ `since`, đọc từ bản ghi incident thô của một căn
     kèm phan_tich đã ghép ở khóa "phan_tich" (incident_store._kem_phan_tich): lệnh tự chạy ở audit, kết quả
-    duyệt ở command (sự cố cũ đã được ghi sẵn kết quả lúc chuyển đổi, incident_tach_lenh.sql)."""
+    duyệt ở command (sự cố cũ đã được ghi sẵn kết quả lúc chuyển đổi)."""
     da_chay: set[str] = set()
     for row in rows:
         phan_tich = row.get("phan_tich") if isinstance(row.get("phan_tich"), dict) else {}

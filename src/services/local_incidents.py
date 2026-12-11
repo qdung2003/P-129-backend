@@ -60,7 +60,7 @@ def _dinh_nghia_cot(bang: BangCon) -> list[str]:
 
 
 def _tao_bang_con(bang: BangCon) -> str:
-    """create table của một bảng con, dựng từ incident_tables (cùng cột với incident_bang_con.sql)."""
+    """create table của một bảng con, dựng từ incident_tables (cùng cột với backend/src/sql/create_table.sql)."""
     dong = [f"{bang.khoa_ngoai} integer not null references incident(id) on delete cascade"]
     if bang.nhieu_dong:
         dong.append("position integer not null")
@@ -69,7 +69,7 @@ def _tao_bang_con(bang: BangCon) -> str:
     return f"create table if not exists {bang.ten} (\n    " + ",\n    ".join(dong) + "\n);"
 
 
-# audit: mỗi lệnh tự chạy một dòng (cột lệnh: incident_tables.LENH_TU_DONG), như incident.sql. Một câu lệnh (không
+# audit: mỗi lệnh tự chạy một dòng (cột lệnh: incident_tables.LENH_TU_DONG), như create_table.sql. Một câu lệnh (không
 # executescript) để dựng lại bảng trong giao dịch chuyển file cũ (_audit_moi_lenh_mot_dong).
 _TAO_AUDIT = (
     "create table if not exists audit (\n    "
@@ -108,7 +108,7 @@ create index if not exists incident_apartment_id_id on incident (apartment_id, i
         *(_tao_bang_con(bang) for bang in BANG_SU_CO),
     ]
 )
-# Cùng tên bảng / cột tiếng Anh với backend/src/sql/incident.sql và incident_bang_con.sql; giá trị vẫn tiếng
+# Cùng tên bảng / cột tiếng Anh với backend/src/sql/create_table.sql; giá trị vẫn tiếng
 # Việt. Bản ghi thô (row) mang mỗi bảng con ở khóa trùng tên bảng như PostgREST trả (incident_tables.py):
 # analysis là một dòng hoặc None, các bảng con khác là danh sách dòng theo position, audit là danh sách dòng theo
 # audit_id (mỗi lệnh tự chạy một dòng).
@@ -118,7 +118,7 @@ _COT_TAO = tuple(cot for cot in COT_INCIDENT if cot != "id")
 # File SQLite tạo trước khi đổi tên bảng có su_co / su_co_audit (cột tiếng Việt): chép một lần sang
 # incident / audit và các bảng con, giữ nguyên bảng cũ. su_co cũ không có created_at: lấy giờ dòng tao_su_co
 # của su_co_audit. su_co chưa có cột phien_ban (trước khi tách cột) thì 3 trường còn trong phan_tich.
-# Cột cũ -> cột mới (incident_chep_tu_su_co.sql ghép cùng cách).
+# Cột cũ -> cột mới (Supabase đã chép cùng cách).
 _DOI_TEN_COT_CU = {
     "id": "id",
     "can_ho": "apartment_id",
@@ -130,7 +130,7 @@ _DOI_TEN_COT_CU = {
     "ly_do_thuc_thi": "execution_reason",
 }
 # Khóa du_lieu của su_co_audit cũ chép lại dữ liệu đã có trong incident (cột, phan_tich, tên hành động):
-# bỏ khi chép sang audit (cùng danh sách với incident_chep_tu_su_co.sql).
+# bỏ khi chép sang audit (Supabase đã bỏ cùng danh sách).
 KHOA_AUDIT_CU_TRUNG = (
     "trang_thai",
     "quyet_dinh",
@@ -187,7 +187,7 @@ def _ghi_bang_con(db: sqlite3.Connection, incident_id: int, con: dict[str, list[
 # ============================================================
 
 # Lệnh code từng suy ra cho sự cố tạo trước khi có danh sách lệnh (chuông mô phỏng của căn hộ = lệnh kích chuông khu
-# trong action_policy); incident_tach_lenh.sql ghi sẵn cùng giá trị trên Supabase.
+# trong action_policy); Supabase đã ghi sẵn cùng giá trị khi tách lệnh (2026-12-11).
 HANH_DONG_SU_CO_CU = "kich_chuong_khu"
 
 
@@ -234,8 +234,8 @@ def _lenh_audit_cu(dong: dict[str, Any]) -> tuple[str | None, list[dict[str, Any
 
 def _audit_moi_lenh_mot_dong(db: sqlite3.Connection) -> None:
     """File SQLite tạo trước khi tách lệnh tự chạy (audit còn cột auto_actions, details, hoặc bảng detail riêng): dựng
-    lại audit mỗi lệnh một dòng, giữ thứ tự (incident_tach_lenh.sql trên Supabase); dòng không có lệnh (tạo / duyệt /
-    từ chối) bỏ, như incident_bo_cot_trung.sql."""
+    lại audit mỗi lệnh một dòng, giữ thứ tự (như Supabase ngày 2026-12-11); dòng không có lệnh (tạo / duyệt /
+    từ chối) bỏ."""
     if "action_name" in _cot(db, "audit"):
         return
     bang = _bang(db)
@@ -280,7 +280,7 @@ def _tach_cot_json_cu(db: sqlite3.Connection) -> None:
     _bu_audit_lenh_tu_dong(db, lenh_cu)
 
 
-# Cột đã bỏ (cùng incident_xoa_cot_suy_ra.sql): audit.actor = he_thong hoặc incident.decided_by;
+# Cột đã bỏ (Supabase bỏ cùng các cột này ngày 2026-12-11): audit.actor = he_thong hoặc incident.decided_by;
 # analysis.sample_count / limitation / priority / overdue = incident_tables.KHOA_SUY_RA, KHOA_HITL_SUY_RA;
 # analysis.previous_deadline / detection_raised_at không ai đọc.
 _COT_SUY_RA_CU = {
@@ -302,7 +302,7 @@ def _xoa_cot_suy_ra(db: sqlite3.Connection) -> None:
     _xoa_cot(db, _COT_SUY_RA_CU)
 
 
-# Cột bỏ vì trùng dữ liệu (cùng incident_bo_cot_trung.sql): analysis.advice_severity = severity,
+# Cột bỏ vì trùng dữ liệu (Supabase bỏ cùng các cột này ngày 2026-12-11): analysis.advice_severity = severity,
 # analysis.auto_actions = lệnh tự chạy ở audit.
 _COT_TRUNG_CU = {"analysis": ("advice_severity", "auto_actions")}
 
@@ -323,7 +323,7 @@ def _bo_cot_trung(db: sqlite3.Connection) -> None:
     _xoa_cot(db, _COT_TRUNG_CU)
 
 
-# Cột jsonb danh sách lệnh đã tách (cùng incident_tach_lenh.sql): analysis.suggested_actions / execution_actions ->
+# Cột jsonb danh sách lệnh đã tách (như Supabase ngày 2026-12-11): analysis.suggested_actions / execution_actions ->
 # bảng command; audit.auto_actions -> cột lệnh của audit (SQLite dựng lại bảng audit, _audit_moi_lenh_mot_dong).
 _COT_LENH_CU = {"analysis": ("suggested_actions", "execution_actions"), "audit": ("auto_actions",)}
 
@@ -349,7 +349,7 @@ def _tach_lenh_analysis(db: sqlite3.Connection) -> None:
     _xoa_cot(db, {"analysis": _COT_LENH_CU["analysis"]})
 
 
-# 4 cột danh sách của analysis đã tách (cùng incident_tach_danh_sach.sql): incident_types / resident_guidance /
+# 4 cột danh sách của analysis đã tách (như Supabase ngày 2026-12-11): incident_types / resident_guidance /
 # extra_guidance (mảng JSON) -> incident_type / guidance; detection_reason (mã nối bằng ";") -> detection_reason.
 _COT_DANH_SACH_CU = {"analysis": ("detection_reason", "incident_types", "resident_guidance", "extra_guidance")}
 

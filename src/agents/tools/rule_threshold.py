@@ -42,6 +42,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import fsum
 from threading import Lock
 
 from src.agents.tools.mang_nhan import lay_bo_dem_nhan
@@ -301,7 +302,7 @@ def _dong_t1_giu_muc(cac_doan: list[ChuoiSoDo], bang: tuple[Dong, ...]) -> tuple
         if doan is None:
             continue
         con_lai = _bo_hai_dau([v for _, v in doan])
-        if sum(con_lai) / len(con_lai) >= dong.nguong:
+        if fsum(con_lai) / len(con_lai) >= dong.nguong:
             dat, tu_doan_truoc = dong, doan_truoc
     return dat, tu_doan_truoc
 
