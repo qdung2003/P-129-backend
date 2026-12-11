@@ -1,15 +1,23 @@
-"""Ba bảng con của incident (evidence, analysis, command) và các cột lệnh của audit; không bảng nào có cột jsonb.
+"""Sáu bảng con của incident và các cột lệnh của audit; không bảng nào có cột jsonb hay mảng (mỗi ô một giá trị).
 
 Supabase: backend/src/sql/incident_bang_con.sql (audit: incident.sql); SQLite local cùng tên (local_incidents.py
 dựng bảng từ các BangCon dưới đây). Cột jsonb danh sách lệnh cũ (analysis.suggested_actions / execution_actions,
-audit.auto_actions) chuyển sang command / cột của audit: incident_tach_lenh.sql.
+audit.auto_actions) chuyển sang command / cột của audit: incident_tach_lenh.sql. 4 cột danh sách cũ của analysis
+(incident_types, resident_guidance, extra_guidance, detection_reason) chuyển sang incident_type / guidance /
+detection_reason: incident_tach_danh_sach.sql.
 
     Bảng       Dòng                                       Nguồn trong code (khóa tiếng Việt)
     evidence   mỗi mẫu bằng chứng một dòng (incident_id,  bang_chung
                position)
-    analysis   mỗi sự cố một dòng (incident_id)           phan_tich, kể cả phan_tich.hitl và phan_tich.tu_van
+    analysis   mỗi sự cố một dòng (incident_id)           phan_tich, kể cả phan_tich.hitl và phan_tich.tu_van (trừ
+                                                          các danh sách bên dưới)
     command    mỗi lệnh đề xuất một dòng (incident_id,    phan_tich.hanh_dong_de_xuat + phan_tich.ket_qua_hanh_dong
                position); kết quả duyệt là cột của dòng   (dong_lenh / doc_lenh)
+    incident_type  mỗi loại sự cố một dòng, giữ thứ tự    tu_van.loai_su_co (dong_loai / doc_loai)
+    guidance   mỗi câu hướng dẫn một dòng: câu cư dân     tu_van.huong_dan_cu_dan + tu_van.huong_dan_bo_sung
+               trước rồi câu bổ sung (cột kind)           (dong_huong_dan / doc_huong_dan)
+    detection_reason  mỗi mã lý do một dòng: cảm biến /   ly_do_phat_hien (dong_ly_do / doc_ly_do)
+               quy tắc / mức
     audit      mỗi lệnh tự chạy một dòng (audit_id)       phan_tich.hanh_dong_tu_dong (dong_audit / doc_lenh_tu_dong)
 
 phan_tich.phien_ban, hitl.muc_do, hitl.han_duyet_luc ở cột version, severity, review_deadline của incident;
@@ -17,25 +25,28 @@ so_mau, gioi_han, hitl.muc_uu_tien, hitl.qua_han_duyet không lưu, tính lại 
 gioi_han ở incident_store._row_to_incident). nhan_dinh_co_ban chỉ lưu khi nguon = llm: nguồn khác thì nó trùng
 nhan_dinh, đọc lại bằng nhan_dinh. hanh_dong_tu_dong không ở analysis: người gọi ghi lệnh mới thành dòng audit
 (dong_audit, khóa TEN_AUDIT, cùng giao dịch với incident), đọc lại từ các dòng audit theo audit_id.
-Không có dòng command = cả hai danh sách rỗng (sự cố cũ không có danh sách đã được ghi sẵn lúc chuyển đổi).
+Không có dòng command = cả hai danh sách rỗng (sự cố cũ không có danh sách đã được ghi sẵn lúc chuyển đổi). Có tu_van
+(cột tu_van của analysis khác NULL) thì 3 danh sách của tu_van luôn có khi đọc, không có dòng = rỗng.
 
 Bản ghi thô (row) mang mỗi bảng con của incident ở khóa trùng tên bảng, như PostgREST trả khi
-select=...,evidence(*),analysis(*),command(*),audit(*): analysis là một dòng (dict) hoặc None, evidence, command và
-audit là danh sách dòng. Khi ghi, mỗi bảng là danh sách dòng chưa có khóa ngoại (analysis: một dòng; audit: dòng
+select=...,evidence(*),analysis(*),command(*),incident_type(*),guidance(*),detection_reason(*),audit(*): analysis là
+một dòng (dict) hoặc None, các bảng còn lại là danh sách dòng. Khi ghi, mỗi bảng là danh sách dòng chưa có khóa ngoại (analysis: một dòng; audit: dòng
 thêm mới). Khóa không có cột (vd do backend khác ghi) không được lưu; có log cảnh báo.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from src.agents.tools.mang_nhan import CAM_BIEN
+from src.agents.tools.rule_threshold import BANG_T1, BANG_T2
+
 logger = logging.getLogger("ai20k.incident_tables")
 
-# Kiểu cột: quyết định cách ghi / đọc (Postgres trả đúng kiểu; SQLite lưu đúng/sai là số, danh sách là JSON).
+# Kiểu cột: quyết định cách ghi / đọc (Postgres trả đúng kiểu; SQLite lưu đúng/sai là số).
 CHU = "chu"
 SO_NGUYEN = "so_nguyen"
 SO_THUC = "so_thuc"
@@ -44,8 +55,6 @@ DUNG_SAI = "dung_sai"
 THOI_DIEM = "thoi_diem"
 # Thời điểm của mẫu bằng chứng: datetime.isoformat() (sensor_detection._bang_chung).
 THOI_DIEM_MAU = "thoi_diem_mau"
-# Danh sách chuỗi (Postgres text[]).
-DANH_SACH_CHU = "danh_sach_chu"
 
 
 @dataclass(frozen=True)
@@ -84,16 +93,12 @@ PHAN_TICH = BangCon(
         "source": ("nguon", CHU),
         "summary": ("nhan_dinh", CHU),
         "base_summary": ("nhan_dinh_co_ban", CHU),
-        "detection_reason": ("ly_do_phat_hien", CHU),
         "anomaly": ("do_la", CHU),
         "wait_seconds": ("hitl.thoi_gian_cho_giay", SO_NGUYEN),
         "escalated_at": ("hitl.leo_thang_luc", THOI_DIEM),
         "manager_notice": ("hitl.thong_bao_bql", CHU),
         "advice_source": ("tu_van.nguon", CHU),
-        "incident_types": ("tu_van.loai_su_co", DANH_SACH_CHU),
         "explanation": ("tu_van.giai_thich", CHU),
-        "resident_guidance": ("tu_van.huong_dan_cu_dan", DANH_SACH_CHU),
-        "extra_guidance": ("tu_van.huong_dan_bo_sung", DANH_SACH_CHU),
     },
 )
 # hanh_dong_de_xuat + ket_qua_hanh_dong: mỗi lệnh đề xuất một dòng, kết quả duyệt của lệnh ở cùng dòng (result NULL =
@@ -123,8 +128,26 @@ LENH_TU_DONG = BangCon(
     khoa_ngoai="audit_id",
 )
 
+# tu_van.loai_su_co: mỗi loại một dòng theo thứ tự thêm vào (incident_advice.them_loai_su_co thêm loại mới vào cuối).
+LOAI_SU_CO = BangCon("incident_type", {"type": ("loai", CHU)}, nhieu_dong=True, bat_buoc=frozenset({"type"}))
+# tu_van.huong_dan_cu_dan + tu_van.huong_dan_bo_sung: mỗi câu một dòng, câu cư dân trước rồi câu bổ sung (position đánh
+# số chung cho cả sự cố); kind cho biết câu thuộc danh sách nào (NHOM_HUONG_DAN).
+HUONG_DAN = BangCon(
+    "guidance",
+    {"kind": ("nhom", CHU), "content": ("cau", CHU)},
+    nhieu_dong=True,
+    bat_buoc=frozenset({"kind", "content"}),
+)
+# ly_do_phat_hien (mã nối bằng "; "): mỗi mã một dòng, tách thành cảm biến / quy tắc / mức (dong_ly_do, doc_ly_do).
+LY_DO = BangCon(
+    "detection_reason",
+    {"sensor": ("cam_bien", CHU), "rule": ("quy_tac", CHU), "level": ("muc", SO_NGUYEN)},
+    nhieu_dong=True,
+    bat_buoc=frozenset({"sensor", "rule"}),
+)
+
 # Bảng con của incident thay toàn bộ dòng mỗi lần ghi.
-BANG_SU_CO = (BANG_CHUNG, PHAN_TICH, LENH)
+BANG_SU_CO = (BANG_CHUNG, PHAN_TICH, LENH, LOAI_SU_CO, HUONG_DAN, LY_DO)
 TEN_BANG_SU_CO = frozenset(bang.ten for bang in BANG_SU_CO)
 # audit: dòng của lệnh tự chạy, chỉ thêm (không thay) cùng giao dịch với incident; bản ghi thô mang các dòng
 # audit của sự cố ở khóa này.
@@ -164,6 +187,19 @@ _KHOA_MUC_DE_XUAT = frozenset({"ten_hanh_dong", "ly_do"})
 _KHOA_MUC_KET_QUA = frozenset({"ten_hanh_dong", "ket_qua", "ly_do", "luc"})
 # Bản local của nhận định; chỉ lưu khi nguon = llm (nguồn khác thì bằng nhan_dinh).
 KHOA_NHAN_DINH_CO_BAN = "nhan_dinh_co_ban"
+# Danh sách của tu_van và lý do phát hiện: lưu ở incident_type / guidance / detection_reason, không ở analysis.
+KHOA_LOAI = "loai_su_co"
+KHOA_CU_DAN = "huong_dan_cu_dan"
+KHOA_BO_SUNG = "huong_dan_bo_sung"
+KHOA_DANH_SACH_TU_VAN = (KHOA_LOAI, KHOA_CU_DAN, KHOA_BO_SUNG)
+NHOM_HUONG_DAN = {KHOA_CU_DAN: "resident", KHOA_BO_SUNG: "extra"}
+KHOA_LY_DO = "ly_do_phat_hien"
+# Mã lý do (sensor_detection._ly_do, rule_threshold): "<cột>_t1_<phan_loai>" = quy tắc threshold, "<cột>_t2_<phan_loai>"
+# = speed (mức = muc của dòng có phan_loai đó trong BANG_T1 / BANG_T2 của cột), "<cột>_giu_muc_mat_dau_do" = hold (giữ
+# mức khi mất đầu dò, không có mức). Cột là tên cảm biến trong rule_threshold; cột sensor lưu tên ngắn (CAM_BIEN).
+QUY_TAC_BANG = {"threshold": ("t1", BANG_T1), "speed": ("t2", BANG_T2)}
+QUY_TAC_GIU_MUC = "hold"
+MA_GIU_MUC = "giu_muc_mat_dau_do"
 
 
 # ============================================================
@@ -187,9 +223,6 @@ def _ghi(gia_tri: Any, kieu: str) -> Any:
         return int(gia_tri)
     if kieu == DUNG_SAI:
         return bool(gia_tri)
-    # Không phải danh sách -> NULL, như incident_bang_con_chep.sql.
-    if kieu == DANH_SACH_CHU:
-        return [str(muc) for muc in gia_tri] if isinstance(gia_tri, list) else None
     return gia_tri
 
 
@@ -259,13 +292,72 @@ def dong_lenh(
     return [{"position": vi_tri, **_dong(LENH, muc)} for vi_tri, muc in enumerate(gop)]
 
 
+def dong_loai(loai_su_co: Any) -> list[dict[str, Any]]:
+    """tu_van.loai_su_co -> dòng incident_type, mỗi loại một dòng theo thứ tự. Không phải danh sách -> không có dòng."""
+    cac_loai = loai_su_co if isinstance(loai_su_co, list) else []
+    return [{"position": vi_tri, **_dong(LOAI_SU_CO, {"loai": str(loai)})} for vi_tri, loai in enumerate(cac_loai)]
+
+
+def dong_huong_dan(cu_dan: Any, bo_sung: Any) -> list[dict[str, Any]]:
+    """tu_van.huong_dan_cu_dan + huong_dan_bo_sung -> dòng guidance: câu cư dân trước rồi câu bổ sung, position đánh số
+    chung. Danh sách không phải list -> không có dòng."""
+    cau = [
+        {"nhom": NHOM_HUONG_DAN[khoa], "cau": str(muc)}
+        for khoa, danh_sach in ((KHOA_CU_DAN, cu_dan), (KHOA_BO_SUNG, bo_sung))
+        for muc in (danh_sach if isinstance(danh_sach, list) else [])
+    ]
+    return [{"position": vi_tri, **_dong(HUONG_DAN, muc)} for vi_tri, muc in enumerate(cau)]
+
+
+def tach_ma_ly_do(ma: str) -> dict[str, Any] | None:
+    """Một mã lý do -> {"cam_bien", "quy_tac", "muc"} (khóa của LY_DO); không đúng dạng mã của rule_threshold -> None."""
+    for cam_bien, cot in CAM_BIEN.items():
+        if not ma.startswith(f"{cot}_"):
+            continue
+        duoi = ma[len(cot) + 1 :]
+        if duoi == MA_GIU_MUC:
+            return {"cam_bien": cam_bien, "quy_tac": QUY_TAC_GIU_MUC, "muc": None}
+        for quy_tac, (tien_to, bang) in QUY_TAC_BANG.items():
+            if duoi.startswith(f"{tien_to}_"):
+                dong = next((d for d in bang[cot] if d.phan_loai == duoi[len(tien_to) + 1 :]), None)
+                if dong is not None:
+                    return {"cam_bien": cam_bien, "quy_tac": quy_tac, "muc": int(dong.muc)}
+    return None
+
+
+def ghep_ma_ly_do(muc: dict[str, Any]) -> str | None:
+    """Ngược với tach_ma_ly_do: {"cam_bien", "quy_tac", "muc"} -> mã lý do; không dựng được -> None."""
+    cot = CAM_BIEN.get(muc.get("cam_bien"))
+    if cot is None:
+        return None
+    if muc.get("quy_tac") == QUY_TAC_GIU_MUC:
+        return f"{cot}_{MA_GIU_MUC}"
+    tien_to, bang = QUY_TAC_BANG.get(muc.get("quy_tac"), (None, None))
+    dong = next((d for d in bang[cot] if int(d.muc) == muc.get("muc")), None) if bang else None
+    return f"{cot}_{tien_to}_{dong.phan_loai}" if dong else None
+
+
+def dong_ly_do(ly_do_phat_hien: Any) -> list[dict[str, Any]]:
+    """ly_do_phat_hien (mã nối bằng ";") -> dòng detection_reason, mỗi mã một dòng theo thứ tự. Mã không tách được (vd
+    nguồn quyết định khi không có mã nào) không lưu, log cảnh báo."""
+    if not isinstance(ly_do_phat_hien, str):
+        return []
+    cac_ma = [ma.strip() for ma in ly_do_phat_hien.split(";") if ma.strip()]
+    tach = [(ma, tach_ma_ly_do(ma)) for ma in cac_ma]
+    if la := [ma for ma, muc in tach if muc is None]:
+        logger.warning("Không lưu mã lý do phát hiện không tách được: %s", ", ".join(la))
+    hop_le = [muc for _, muc in tach if muc is not None]
+    return [{"position": vi_tri, **_dong(LY_DO, muc)} for vi_tri, muc in enumerate(hop_le)]
+
+
 def luu_phan_tich(phan_tich: dict[str, Any], bang_chung: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """phan_tich đầy đủ (và bằng chứng) -> cột của incident (phien_ban -> version, hitl.muc_do -> severity,
     hitl.han_duyet_luc -> review_deadline; trường không có thì không ghi cột đó) + {"analysis": [một dòng],
-    "command": dòng của hanh_dong_de_xuat / ket_qua_hanh_dong} (+ {"evidence": dòng} khi có bang_chung; None = không
+    "command": dòng của hanh_dong_de_xuat / ket_qua_hanh_dong, "incident_type" / "guidance": dòng của các danh sách
+    của tu_van, "detection_reason": dòng của ly_do_phat_hien} (+ {"evidence": dòng} khi có bang_chung; None = không
     đụng bằng chứng). Khóa tính lại khi đọc (KHOA_SUY_RA, KHOA_HITL_SUY_RA), hanh_dong_tu_dong (người gọi ghi lệnh
     mới bằng dong_audit) và nhan_dinh_co_ban khi nguon không phải llm bỏ qua, không báo khóa không có cột."""
-    bo = {*KHOA_SUY_RA, KHOA_O_AUDIT, KHOA_DE_XUAT, KHOA_KET_QUA}
+    bo = {*KHOA_SUY_RA, KHOA_O_AUDIT, KHOA_DE_XUAT, KHOA_KET_QUA, KHOA_LY_DO}
     if phan_tich.get("nguon") != "llm":
         bo.add(KHOA_NHAN_DINH_CO_BAN)
     con_lai = {khoa: gia_tri for khoa, gia_tri in phan_tich.items() if khoa not in bo}
@@ -279,10 +371,24 @@ def luu_phan_tich(phan_tich: dict[str, Any], bang_chung: list[dict[str, Any]] | 
             if khoa in hitl:
                 cot[ten_cot] = hitl.pop(khoa)
         con_lai["hitl"] = hitl
+    tu_van = con_lai.get("tu_van")
+    danh_sach = {}
+    if isinstance(tu_van, dict):
+        danh_sach = {khoa: tu_van.get(khoa) for khoa in KHOA_DANH_SACH_TU_VAN}
+        con_lai["tu_van"] = {khoa: gia_tri for khoa, gia_tri in tu_van.items() if khoa not in danh_sach}
     khoa_la = _khoa_la(PHAN_TICH, con_lai)
+    # Danh sách của tu_van / lý do phát hiện sai kiểu thì không có dòng nào: báo như khóa không có cột.
+    khoa_la.update(
+        f"tu_van.{khoa}" for khoa, gia_tri in danh_sach.items() if gia_tri is not None and not isinstance(gia_tri, list)
+    )
+    if phan_tich.get(KHOA_LY_DO) is not None and not isinstance(phan_tich[KHOA_LY_DO], str):
+        khoa_la.add(KHOA_LY_DO)
     con = {
         PHAN_TICH.ten: [_dong(PHAN_TICH, con_lai)],
         LENH.ten: dong_lenh(phan_tich.get(KHOA_DE_XUAT), phan_tich.get(KHOA_KET_QUA), khoa_la),
+        LOAI_SU_CO.ten: dong_loai(danh_sach.get(KHOA_LOAI)),
+        HUONG_DAN.ten: dong_huong_dan(danh_sach.get(KHOA_CU_DAN), danh_sach.get(KHOA_BO_SUNG)),
+        LY_DO.ten: dong_ly_do(phan_tich.get(KHOA_LY_DO)),
     }
     if bang_chung is not None:
         con[BANG_CHUNG.ten] = _danh_sach(BANG_CHUNG, bang_chung, khoa_la, "bang_chung[].")
@@ -326,8 +432,6 @@ def _doc(gia_tri: Any, kieu: str) -> Any:
         return None
     if kieu == DUNG_SAI:
         return bool(gia_tri)
-    if kieu == DANH_SACH_CHU:
-        return json.loads(gia_tri) if isinstance(gia_tri, str) else list(gia_tri)
     if kieu in (THOI_DIEM, THOI_DIEM_MAU):
         return iso_utc(gia_tri, micro_giay=kieu == THOI_DIEM)
     return gia_tri
@@ -393,10 +497,38 @@ def doc_lenh(dong: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], l
     return de_xuat, ket_qua
 
 
+def doc_loai(dong: list[dict[str, Any]] | None) -> list[str]:
+    """Dòng incident_type của một sự cố (thứ tự bất kỳ) -> tu_van.loai_su_co theo position."""
+    return [muc["loai"] for muc in doc_danh_sach(LOAI_SU_CO, dong)]
+
+
+def doc_huong_dan(dong: list[dict[str, Any]] | None) -> tuple[list[str], list[str]]:
+    """Dòng guidance của một sự cố (thứ tự bất kỳ) -> (huong_dan_cu_dan, huong_dan_bo_sung), mỗi danh sách theo
+    position."""
+    theo_nhom: dict[str, list[str]] = {nhom: [] for nhom in NHOM_HUONG_DAN.values()}
+    for muc in doc_danh_sach(HUONG_DAN, dong):
+        theo_nhom.setdefault(muc["nhom"], []).append(muc["cau"])
+    return theo_nhom[NHOM_HUONG_DAN[KHOA_CU_DAN]], theo_nhom[NHOM_HUONG_DAN[KHOA_BO_SUNG]]
+
+
+def doc_ly_do(dong: list[dict[str, Any]] | None) -> str | None:
+    """Dòng detection_reason của một sự cố (thứ tự bất kỳ) -> ly_do_phat_hien: mã dựng lại theo BANG_T1 / BANG_T2, nối
+    bằng "; "; không có dòng -> None."""
+    cac_ma = []
+    for muc in doc_danh_sach(LY_DO, dong):
+        ma = ghep_ma_ly_do(muc)
+        if ma is None:
+            logger.warning("Không dựng lại được mã lý do phát hiện: %s", muc)
+        else:
+            cac_ma.append(ma)
+    return "; ".join(cac_ma) or None
+
+
 def doc_phan_tich(row: dict[str, Any]) -> dict[str, Any]:
     """phan_tich đầy đủ của bản ghi thô: dòng analysis cùng cột version, severity, review_deadline, lệnh đề xuất /
-    kết quả từ command (khi bản ghi có command; ket_qua_hanh_dong chỉ khi có kết quả), lệnh tự chạy từ audit (khi
-    bản ghi có audit và có lệnh), và các khóa tính lại (so_mau khi bản ghi có evidence; hitl.muc_uu_tien /
+    kết quả từ command (khi bản ghi có command; ket_qua_hanh_dong chỉ khi có kết quả), danh sách của tu_van từ
+    incident_type / guidance (khi bản ghi có các bảng đó và có tu_van hoặc có dòng), ly_do_phat_hien từ
+    detection_reason (khi có dòng), lệnh tự chạy từ audit (khi bản ghi có audit và có lệnh), và các khóa tính lại (so_mau khi bản ghi có evidence; hitl.muc_uu_tien /
     hitl.qua_han_duyet khi có severity / review_deadline; nhan_dinh_co_ban = nhan_dinh khi nguon không phải llm).
 
     Không có dòng analysis (hoặc bản ghi không chọn bảng analysis) thì chỉ có các cột của incident và lệnh.
@@ -409,6 +541,16 @@ def doc_phan_tich(row: dict[str, Any]) -> dict[str, Any]:
         phan_tich[KHOA_DE_XUAT] = de_xuat
         if ket_qua:
             phan_tich[KHOA_KET_QUA] = ket_qua
+    danh_sach: dict[str, list[str]] = {}
+    if LOAI_SU_CO.ten in row:
+        danh_sach[KHOA_LOAI] = doc_loai(row[LOAI_SU_CO.ten])
+    if HUONG_DAN.ten in row:
+        danh_sach[KHOA_CU_DAN], danh_sach[KHOA_BO_SUNG] = doc_huong_dan(row[HUONG_DAN.ten])
+    tu_van = phan_tich.get("tu_van")
+    if danh_sach and (isinstance(tu_van, dict) or any(danh_sach.values())):
+        phan_tich["tu_van"] = {**(tu_van if isinstance(tu_van, dict) else {}), **danh_sach}
+    if LY_DO.ten in row and (ly_do := doc_ly_do(row[LY_DO.ten])):
+        phan_tich[KHOA_LY_DO] = ly_do
     if lenh := doc_lenh_tu_dong(row.get(TEN_AUDIT)):
         phan_tich[KHOA_O_AUDIT] = lenh
     if "version" in row:

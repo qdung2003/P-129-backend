@@ -2,7 +2,8 @@
 -- cause / auto_actions cua audit. Chay SAU incident.sql va incident_bang_con.sql. Khong sua / xoa cot jsonb cu (xoa o
 -- incident_xoa_cot_jsonb_cu.sql; sau buoc do file nay khong chay duoc nua).
 -- FILE LICH SU: cot nguon da xoa tren Supabase ngay 2026-12-11; dich la schema truoc incident_tach_lenh.sql (cot
--- jsonb danh sach lenh cua analysis / audit), khong cap nhat theo bang command / cot lenh cua audit.
+-- jsonb danh sach lenh cua analysis / audit) va incident_tach_danh_sach.sql (4 cot danh sach cua analysis), khong
+-- cap nhat theo bang command / incident_type / guidance / detection_reason / cot lenh cua audit.
 --
 -- Chay lai van an toan, chi chep phan chua chep:
 --   - evidence: su co chua co dong evidence;

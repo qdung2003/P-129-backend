@@ -5,8 +5,8 @@ cho telemetry. Sự cố lưu ở bảng incident, audit ở bảng audit; RLS b
 policy cho anon (xem backend/src/sql/incident.sql). Bảng cũ su_co / su_co_audit giữ nguyên trên
 Supabase nhưng code không đọc/ghi.
 
-Tên cột của incident / audit và 3 bảng con (evidence, analysis, command) là tiếng Anh (backend/src/sql/incident.sql,
-incident_bang_con.sql); không bảng nào có cột jsonb.
+Tên cột của incident / audit và 6 bảng con (evidence, analysis, command, incident_type, guidance, detection_reason)
+là tiếng Anh (backend/src/sql/incident.sql, incident_bang_con.sql); không bảng nào có cột jsonb hay mảng.
 Chỉ bản ghi thô (row) trong module này, local_incidents và incident_tables dùng tên cột; _row_to_incident /
 _row_to_decision / _row_to_history đổi sang tên tiếng Việt của API mà luồng sự cố và frontend dùng.
 
@@ -14,7 +14,8 @@ Trong code, bằng chứng là danh sách mẫu và mọi thứ khác của sự
 (cập nhật có kiểm tra phiên bản), phan_tich["hitl"] (mức phát hiện, mức ưu tiên, thời hạn duyệt...), tư vấn,
 lệnh tự động, đề xuất và kết quả từng lệnh (incident_advice.py). Khi lưu, phien_ban / hitl.muc_do /
 hitl.han_duyet_luc ở cột version / severity / review_deadline của incident; đề xuất và kết quả từng lệnh ở bảng
-command (mỗi lệnh đề xuất một dòng); phần còn lại ở bảng analysis, mỗi trường một cột, bằng chứng ở bảng evidence
+command (mỗi lệnh đề xuất một dòng); loại sự cố, câu hướng dẫn và mã lý do phát hiện ở incident_type, guidance,
+detection_reason (mỗi phần tử một dòng); phần còn lại ở bảng analysis, mỗi trường một cột, bằng chứng ở bảng evidence
 (incident_tables.py: luu_phan_tich khi ghi, doc_phan_tich khi đọc), nên phần còn lại của code không đổi. Bản ghi thô
 mang mỗi bảng con ở khóa trùng tên bảng (PostgREST nhúng bảng con theo khóa ngoại).
 Ghi incident cùng các bảng con và dòng audit của lệnh tự chạy qua hàm Postgres incident_create /

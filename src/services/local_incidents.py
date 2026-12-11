@@ -13,12 +13,14 @@ from src.services.incident_tables import (
     BANG_SU_CO,
     CHU,
     COT_INCIDENT,
-    DANH_SACH_CHU,
     DUNG_SAI,
+    HUONG_DAN,
     KHOA_DE_XUAT,
     KHOA_KET_QUA,
     LENH,
     LENH_TU_DONG,
+    LOAI_SU_CO,
+    LY_DO,
     SO_NGUYEN,
     SO_THUC,
     TEN_AUDIT,
@@ -28,7 +30,10 @@ from src.services.incident_tables import (
     BangCon,
     dong_audit,
     dong_bang_chung,
+    dong_huong_dan,
     dong_lenh,
+    dong_loai,
+    dong_ly_do,
     luu_phan_tich,
 )
 
@@ -39,7 +44,6 @@ _KIEU_SQLITE = {
     DUNG_SAI: "integer",
     THOI_DIEM: "text",
     THOI_DIEM_MAU: "text",
-    DANH_SACH_CHU: "text",  # mảng JSON
 }
 
 
@@ -106,7 +110,7 @@ create index if not exists incident_apartment_id_id on incident (apartment_id, i
 )
 # Cùng tên bảng / cột tiếng Anh với backend/src/sql/incident.sql và incident_bang_con.sql; giá trị vẫn tiếng
 # Việt. Bản ghi thô (row) mang mỗi bảng con ở khóa trùng tên bảng như PostgREST trả (incident_tables.py):
-# analysis là một dòng hoặc None, evidence / command là danh sách dòng theo position, audit là danh sách dòng theo
+# analysis là một dòng hoặc None, các bảng con khác là danh sách dòng theo position, audit là danh sách dòng theo
 # audit_id (mỗi lệnh tự chạy một dòng).
 
 # Cột ghi khi tạo sự cố (row của incident_store còn có thể kèm khóa khác, vd trong test).
@@ -158,14 +162,9 @@ def _chi_cot(luu: dict[str, Any]) -> dict[str, Any]:
     return {khoa: gia_tri for khoa, gia_tri in luu.items() if khoa not in TEN_BANG_GHI_KEM}
 
 
-def _gia_tri_sqlite(gia_tri: Any) -> Any:
-    return json.dumps(gia_tri, ensure_ascii=False) if isinstance(gia_tri, list) else gia_tri
-
-
 def _chen(db: sqlite3.Connection, bang: str, dong: dict[str, Any]) -> int:
     lenh = db.execute(
-        f"insert into {bang} ({', '.join(dong)}) values ({', '.join('?' for _ in dong)})",
-        tuple(_gia_tri_sqlite(v) for v in dong.values()),
+        f"insert into {bang} ({', '.join(dong)}) values ({', '.join('?' for _ in dong)})", tuple(dong.values())
     )
     return lenh.lastrowid
 
@@ -350,6 +349,37 @@ def _tach_lenh_analysis(db: sqlite3.Connection) -> None:
     _xoa_cot(db, {"analysis": _COT_LENH_CU["analysis"]})
 
 
+# 4 cột danh sách của analysis đã tách (cùng incident_tach_danh_sach.sql): incident_types / resident_guidance /
+# extra_guidance (mảng JSON) -> incident_type / guidance; detection_reason (mã nối bằng ";") -> detection_reason.
+_COT_DANH_SACH_CU = {"analysis": ("detection_reason", "incident_types", "resident_guidance", "extra_guidance")}
+
+
+def _tach_danh_sach_analysis(db: sqlite3.Connection) -> None:
+    """File SQLite tạo trước khi tách 4 cột danh sách của analysis: chép sang incident_type / guidance /
+    detection_reason (bảng đã có dòng của sự cố thì bỏ qua; mã lý do không tách được không chép, như dong_ly_do), rồi
+    xóa 4 cột."""
+    cot_cu = [cot for cot in _COT_DANH_SACH_CU["analysis"] if cot in _cot(db, "analysis")]
+    if not cot_cu:
+        return
+    for dong in [dict(r) for r in db.execute("select * from analysis")]:
+
+        def mang(cot: str, dong: dict[str, Any] = dong) -> Any:
+            return json.loads(dong[cot]) if dong.get(cot) is not None else None
+
+        con = {
+            LOAI_SU_CO.ten: dong_loai(mang("incident_types")),
+            HUONG_DAN.ten: dong_huong_dan(mang("resident_guidance"), mang("extra_guidance")),
+            LY_DO.ten: dong_ly_do(dong.get("detection_reason")),
+        }
+        con = {
+            bang: dong_moi
+            for bang, dong_moi in con.items()
+            if not db.execute(f"select 1 from {bang} where incident_id = ?", (dong["incident_id"],)).fetchone()
+        }
+        _ghi_bang_con(db, dong["incident_id"], con)
+    _xoa_cot(db, {"analysis": tuple(cot_cu)})
+
+
 def _chep_bang_cu(db: sqlite3.Connection) -> None:
     """Chép su_co / su_co_audit của file SQLite cũ sang incident / audit và các bảng con khi incident còn trống (audit:
     chỉ lệnh tự chạy; lệnh chỉ có trong phan_tich cũ thì bù dòng audit; danh sách lệnh thiếu thì ghi sẵn)."""
@@ -401,6 +431,7 @@ def _connect(path: str) -> Iterator[sqlite3.Connection]:
         _xoa_cot_suy_ra(db)
         _bo_cot_trung(db)
         _tach_lenh_analysis(db)
+        _tach_danh_sach_analysis(db)
         _chep_bang_cu(db)
         db.commit()  # chép bảng cũ (nếu có) xong trước "begin immediate" của các hàm ghi
         yield db
@@ -412,9 +443,8 @@ def _connect(path: str) -> Iterator[sqlite3.Connection]:
 
 
 def _serialize(db: sqlite3.Connection, records: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
-    """Dòng incident -> bản ghi thô kèm các bảng con: analysis một dòng (hoặc None), evidence danh sách dòng
-    theo position, audit danh sách dòng theo audit_id (incident_tables đọc như dòng PostgREST; cột danh sách là
-    chuỗi JSON)."""
+    """Dòng incident -> bản ghi thô kèm các bảng con: analysis một dòng (hoặc None), các bảng con khác danh sách dòng
+    theo position, audit danh sách dòng theo audit_id (incident_tables đọc như dòng PostgREST)."""
     rows = [dict(record) for record in records]
     if not rows:
         return rows
