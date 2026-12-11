@@ -491,7 +491,6 @@ def _nang_muc_phat_hien(
     hitl.update(
         muc_do="khan_cap",
         muc_uu_tien="khan_cap",
-        nang_muc_phat_hien_luc=_iso(now),
         qua_han_duyet=False,
         thong_bao_bql="Bộ phát hiện nâng mức sự cố từ Cao lên Khẩn cấp.",
     )
@@ -558,7 +557,6 @@ def _het_han_khan_cap(su_co: dict[str, Any], now: datetime) -> ThayDoi:
     if hitl.get("muc_do") != "khan_cap" or han is None or now < han:
         return None
     hitl.update(
-        han_duyet_truoc=hitl.get("han_duyet_luc"),
         han_duyet_luc=None,
         qua_han_duyet=True,
         thong_bao_bql="Đã quá hạn duyệt. " + THONG_BAO_CHO_BQL,
@@ -573,7 +571,6 @@ def _het_han_muc_cao(su_co: dict[str, Any], now: datetime) -> ThayDoi:
     if hitl.get("muc_do") != "cao" or han is None or now < han:
         return None  # đã đổi kể từ lúc quét
     wait = int(hitl.get("thoi_gian_cho_giay") or get_settings().incident_wait_seconds)
-    hitl["han_duyet_truoc"] = hitl.get("han_duyet_luc")
     if hitl.get("muc_uu_tien") != "khan_cap":
         hitl.update(
             muc_uu_tien="khan_cap",

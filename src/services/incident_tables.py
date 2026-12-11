@@ -1,16 +1,19 @@
-"""Ba bảng con thay ba cột jsonb cùng tên: evidence, analysis (của incident) và detail (của audit).
+"""Hai bảng con thay hai cột jsonb cùng tên của incident: evidence, analysis; details của audit là 2 cột của audit.
 
-Supabase: backend/src/sql/incident_bang_con.sql; SQLite local cùng tên (local_incidents.py dựng bảng từ các
-BangCon dưới đây). Cột jsonb cũ incident.evidence / incident.analysis / audit.details đã xóa trên Supabase
-(incident_xoa_cot_jsonb_cu.sql).
+Supabase: backend/src/sql/incident_bang_con.sql (2 cột của audit: incident.sql); SQLite local cùng tên
+(local_incidents.py dựng bảng từ các BangCon dưới đây). Cột jsonb cũ incident.evidence / incident.analysis /
+audit.details đã xóa trên Supabase (incident_xoa_cot_jsonb_cu.sql); bảng detail cũ gộp vào audit
+(incident_gop_detail_vao_audit.sql).
 
     Bảng       Dòng                                       Nguồn trong code (khóa tiếng Việt)
     evidence   mỗi mẫu bằng chứng một dòng (incident_id,  bang_chung
                position)
     analysis   mỗi sự cố một dòng (incident_id)           phan_tich, kể cả phan_tich.hitl và phan_tich.tu_van
-    detail     mỗi audit tối đa một dòng (audit_id)       details của audit (nguyen_nhan, hanh_dong_tu_dong)
+    audit      cột cause, auto_actions (NULL = không có)  details của audit (nguyen_nhan, hanh_dong_tu_dong)
 
-phan_tich.phien_ban, hitl.muc_do, hitl.han_duyet_luc ở cột version, severity, review_deadline của incident. Ba
+phan_tich.phien_ban, hitl.muc_do, hitl.han_duyet_luc ở cột version, severity, review_deadline của incident;
+so_mau, gioi_han, hitl.muc_uu_tien, hitl.qua_han_duyet không lưu, tính lại khi đọc (KHOA_SUY_RA, doc_phan_tich;
+gioi_han ở incident_store._row_to_incident). Ba
 danh sách lệnh của phan_tich (hanh_dong_de_xuat, hanh_dong_tu_dong, ket_qua_hanh_dong) và details.hanh_dong_tu_dong
 là cột jsonb, lưu nguyên danh sách; NULL = không có khóa (sự cố cũ, code suy ra từ incident_advice.de_xuat_cua /
 ket_qua_hanh_dong_cua).
@@ -82,16 +85,10 @@ PHAN_TICH = BangCon(
         "source": ("nguon", CHU),
         "summary": ("nhan_dinh", CHU),
         "base_summary": ("nhan_dinh_co_ban", CHU),
-        "limitation": ("gioi_han", CHU),
-        "sample_count": ("so_mau", SO_NGUYEN),
         "detection_reason": ("ly_do_phat_hien", CHU),
         "anomaly": ("do_la", CHU),
-        "priority": ("hitl.muc_uu_tien", CHU),
         "wait_seconds": ("hitl.thoi_gian_cho_giay", SO_NGUYEN),
-        "overdue": ("hitl.qua_han_duyet", DUNG_SAI),
-        "previous_deadline": ("hitl.han_duyet_truoc", THOI_DIEM),
         "escalated_at": ("hitl.leo_thang_luc", THOI_DIEM),
-        "detection_raised_at": ("hitl.nang_muc_phat_hien_luc", THOI_DIEM),
         "manager_notice": ("hitl.thong_bao_bql", CHU),
         "advice_source": ("tu_van.nguon", CHU),
         "advice_severity": ("tu_van.muc_do", CHU),
@@ -104,8 +101,10 @@ PHAN_TICH = BangCon(
         "execution_actions": ("ket_qua_hanh_dong", DANH_SACH_JSON),
     },
 )
+# details của audit: KHÔNG phải bảng con, là 2 cột của audit (bảng detail cũ đã gộp vào); dùng BangCon để dùng lại
+# _dong / doc_mot_dong.
 CHI_TIET = BangCon(
-    "detail",
+    "audit",
     {"cause": ("nguyen_nhan", CHU), "auto_actions": ("hanh_dong_tu_dong", DANH_SACH_JSON)},
     khoa_ngoai="audit_id",
 )
@@ -131,6 +130,12 @@ COT_INCIDENT = (
 )
 # Trường của phan_tich["hitl"] lưu ở cột riêng của incident: khóa hitl -> tên cột (phien_ban ở cột version).
 _COT_HITL = {"muc_do": "severity", "han_duyet_luc": "review_deadline"}
+# Không lưu, tính lại khi đọc (doc_phan_tich): so_mau = số mẫu bằng chứng; trong hitl: muc_uu_tien = khan_cap khi
+# muc_do khan_cap hoặc đã leo thang (leo_thang_luc), còn lại = muc_do; qua_han_duyet = không còn han_duyet_luc
+# (incident_pipeline chỉ bỏ han_duyet_luc ở đúng chỗ đặt qua_han_duyet = True). gioi_han = câu cố định
+# evidence_analysis.GIOI_HAN, incident_store._row_to_incident gán khi có bằng chứng.
+KHOA_SUY_RA = ("so_mau", "gioi_han")
+KHOA_HITL_SUY_RA = ("muc_uu_tien", "qua_han_duyet")
 
 
 # ============================================================
@@ -207,14 +212,15 @@ def dong_bang_chung(bang_chung: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def luu_phan_tich(phan_tich: dict[str, Any], bang_chung: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """phan_tich đầy đủ (và bằng chứng) -> cột của incident (phien_ban -> version, hitl.muc_do -> severity,
     hitl.han_duyet_luc -> review_deadline; trường không có thì không ghi cột đó) + {"analysis": [một dòng]}
-    (+ {"evidence": dòng} khi có bang_chung; None = không đụng bằng chứng)."""
-    con_lai = dict(phan_tich)
+    (+ {"evidence": dòng} khi có bang_chung; None = không đụng bằng chứng). Khóa tính lại khi đọc (KHOA_SUY_RA,
+    KHOA_HITL_SUY_RA) bỏ qua, không báo khóa không có cột."""
+    con_lai = {khoa: gia_tri for khoa, gia_tri in phan_tich.items() if khoa not in KHOA_SUY_RA}
     cot: dict[str, Any] = {}
     if "phien_ban" in con_lai:
         cot["version"] = int(con_lai.pop("phien_ban"))
     hitl = con_lai.get("hitl")
     if isinstance(hitl, dict):
-        hitl = dict(hitl)
+        hitl = {khoa: gia_tri for khoa, gia_tri in hitl.items() if khoa not in KHOA_HITL_SUY_RA}
         for khoa, ten_cot in _COT_HITL.items():
             if khoa in hitl:
                 cot[ten_cot] = hitl.pop(khoa)
@@ -228,7 +234,7 @@ def luu_phan_tich(phan_tich: dict[str, Any], bang_chung: list[dict[str, Any]] | 
 
 
 def tach_details(details: dict[str, Any]) -> dict[str, Any] | None:
-    """details của audit -> dòng detail (chưa có audit_id), hoặc None khi không có nguyên nhân / lệnh."""
+    """details của audit -> cột cause / auto_actions của audit, hoặc None khi không có nguyên nhân / lệnh."""
     _bao_khoa_la(_khoa_la(CHI_TIET, details, "details."))
     dong = _dong(CHI_TIET, details)
     return dong if any(gia_tri is not None for gia_tri in dong.values()) else None
@@ -280,7 +286,7 @@ def doc_danh_sach(bang: BangCon, dong: list[dict[str, Any]] | None) -> list[dict
 
 
 def doc_mot_dong(bang: BangCon, dong: dict[str, Any] | list[dict[str, Any]] | None) -> dict[str, Any]:
-    """Dòng analysis / detail -> object khóa tiếng Việt: chỉ cột khác NULL (NULL = không có khóa); object con
+    """Dòng analysis / cột details của audit -> object khóa tiếng Việt: chỉ cột khác NULL (NULL = không có khóa); object con
     (hitl, tu_van) chỉ có khi có ít nhất một cột của nó. Cột không có trong dòng (chỉ chọn vài cột) bỏ qua.
     `dong` có thể là danh sách 0-1 dòng (dạng khi ghi)."""
     if isinstance(dong, list):
@@ -298,25 +304,32 @@ def ghep_bang_chung(row: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def doc_phan_tich(row: dict[str, Any]) -> dict[str, Any]:
-    """phan_tich đầy đủ của bản ghi thô: dòng analysis cùng cột version, severity, review_deadline.
+    """phan_tich đầy đủ của bản ghi thô: dòng analysis cùng cột version, severity, review_deadline, và các khóa
+    tính lại (so_mau khi bản ghi có evidence; hitl.muc_uu_tien / hitl.qua_han_duyet khi có severity /
+    review_deadline).
 
     Không có dòng analysis (hoặc bản ghi không chọn bảng analysis) thì chỉ có các cột của incident.
     """
     phan_tich = doc_mot_dong(PHAN_TICH, row.get(PHAN_TICH.ten))
     if "version" in row:
         phan_tich["phien_ban"] = row["version"]
+    if BANG_CHUNG.ten in row:
+        phan_tich["so_mau"] = len(row[BANG_CHUNG.ten] or [])
     co_cot = [cot for cot in _COT_HITL.values() if cot in row]
     hitl = phan_tich.get("hitl")
     if co_cot and (isinstance(hitl, dict) or any(row[cot] is not None for cot in co_cot)):
         hitl = dict(hitl) if isinstance(hitl, dict) else {}
         if "severity" in row:
             hitl["muc_do"] = row["severity"]
+            leo_thang = row["severity"] == "khan_cap" or hitl.get("leo_thang_luc")
+            hitl["muc_uu_tien"] = "khan_cap" if leo_thang else row["severity"]
         if "review_deadline" in row:
             hitl["han_duyet_luc"] = iso_utc(row["review_deadline"])
+            hitl["qua_han_duyet"] = row["review_deadline"] is None
         phan_tich["hitl"] = hitl
     return phan_tich
 
 
 def doc_details(dong: dict[str, Any] | list[dict[str, Any]] | None) -> dict[str, Any]:
-    """Dòng detail (None = audit không có dòng detail) -> details của audit."""
+    """Cột cause / auto_actions của một dòng audit (NULL = không có) -> details của audit."""
     return doc_mot_dong(CHI_TIET, dong)

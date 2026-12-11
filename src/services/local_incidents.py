@@ -43,8 +43,7 @@ _KIEU_SQLITE = {
 def _tao_bang_con(bang: BangCon) -> str:
     """create table của một bảng con, dựng từ incident_tables (cùng cột với incident_bang_con.sql). Cột thời
     điểm phải đọc được bằng julianday, như timestamptz của Postgres."""
-    cha = "audit(audit_id)" if bang.khoa_ngoai == "audit_id" else "incident(id)"
-    dong = [f"{bang.khoa_ngoai} integer not null references {cha} on delete cascade"]
+    dong = [f"{bang.khoa_ngoai} integer not null references incident(id) on delete cascade"]
     if bang.nhieu_dong:
         dong.append("position integer not null")
     for cot, (_, kieu) in bang.cot.items():
@@ -55,6 +54,9 @@ def _tao_bang_con(bang: BangCon) -> str:
     dong.append(f"primary key ({bang.khoa_ngoai}{', position' if bang.nhieu_dong else ''})")
     return f"create table if not exists {bang.ten} (\n    " + ",\n    ".join(dong) + "\n);"
 
+
+# details của audit (incident_tables.CHI_TIET): cột cause / auto_actions của audit, NULL = không có.
+_COT_DETAILS = ",\n    ".join(f"{cot} {_KIEU_SQLITE[kieu]}" for cot, (_, kieu) in CHI_TIET.cot.items())
 
 SCHEMA = "\n".join(
     [
@@ -79,15 +81,16 @@ create table if not exists audit (
     audit_id integer primary key,
     incident_id integer not null references incident(id),
     action text not null,
-    actor text not null
-);""",
-        *(_tao_bang_con(bang) for bang in (*BANG_SU_CO, CHI_TIET)),
+    """
+        + _COT_DETAILS
+        + "\n);",
+        *(_tao_bang_con(bang) for bang in BANG_SU_CO),
     ]
 )
 # Cùng tên bảng / cột tiếng Anh với backend/src/sql/incident.sql và incident_bang_con.sql; giá trị vẫn tiếng
 # Việt. Bản ghi thô (row) mang mỗi bảng con ở khóa trùng tên bảng như PostgREST trả (incident_tables.py):
 # analysis là một dòng hoặc None, evidence là danh sách dòng theo position. audit không có cột thời gian: giờ tạo =
-# incident.created_at, giờ quyết định = incident.decided_at, lệnh tự chạy = luc trong detail.auto_actions.
+# incident.created_at, giờ quyết định = incident.decided_at, lệnh tự chạy = luc trong audit.auto_actions.
 
 # Cột ghi khi tạo sự cố (row của incident_store còn có thể kèm khóa khác, vd trong test).
 _COT_TAO = tuple(cot for cot in COT_INCIDENT if cot != "id")
@@ -126,6 +129,10 @@ def _cot(db: sqlite3.Connection, bang: str) -> set[str]:
     return {cot["name"] for cot in db.execute(f"pragma table_info({bang})")}
 
 
+def _bang(db: sqlite3.Connection) -> set[str]:
+    return {r["name"] for r in db.execute("select name from sqlite_master where type = 'table'")}
+
+
 def _chi_bang_con(luu: dict[str, Any]) -> dict[str, Any]:
     return {khoa: gia_tri for khoa, gia_tri in luu.items() if khoa in TEN_BANG_SU_CO}
 
@@ -156,14 +163,13 @@ def _ghi_bang_con(db: sqlite3.Connection, incident_id: int, con: dict[str, list[
             _chen(db, bang.ten, {"incident_id": incident_id, **dong})
 
 
-def _ghi_detail(db: sqlite3.Connection, audit_id: int, details: dict) -> None:
-    if (dong := tach_details(details)) is not None:
-        _chen(db, CHI_TIET.ten, {"audit_id": audit_id, **dong})
+def _cot_details(details: dict) -> dict[str, Any]:
+    """details của audit -> cột cause / auto_actions (rỗng khi không có nguyên nhân / lệnh)."""
+    return tach_details(details) or {}
 
 
-def _audit(db: sqlite3.Connection, incident_id: int, action: str, actor: str, details: dict) -> None:
-    audit_id = _chen(db, "audit", {"incident_id": incident_id, "action": action, "actor": actor})
-    _ghi_detail(db, audit_id, details)
+def _audit(db: sqlite3.Connection, incident_id: int, action: str, details: dict) -> None:
+    _chen(db, "audit", {"incident_id": incident_id, "action": action, **_cot_details(details)})
 
 
 # ============================================================
@@ -171,9 +177,26 @@ def _audit(db: sqlite3.Connection, incident_id: int, action: str, actor: str, de
 # ============================================================
 
 
+def _gop_detail_vao_audit(db: sqlite3.Connection) -> None:
+    """File SQLite tạo trước khi gộp bảng detail vào audit: thêm cột cause / auto_actions cho audit, chép dòng của
+    detail sang theo audit_id rồi xóa bảng (incident_gop_detail_vao_audit.sql trên Supabase)."""
+    co = _cot(db, "audit")
+    for cot, (_, kieu) in CHI_TIET.cot.items():
+        if cot not in co:
+            db.execute(f"alter table audit add column {cot} {_KIEU_SQLITE[kieu]}")
+    if "detail" in _bang(db):
+        cot = list(CHI_TIET.cot)
+        db.execute(
+            f"update audit set ({', '.join(cot)}) = (select {', '.join(f'd.{c}' for c in cot)} from detail as d"
+            " where d.audit_id = audit.audit_id) where audit_id in (select audit_id from detail)"
+        )
+        db.execute("drop table detail")
+
+
 def _tach_cot_json_cu(db: sqlite3.Connection) -> None:
     """File SQLite tạo trước khi có bảng con: incident còn cột evidence / analysis, audit còn cột details (JSON)
-    -> chép sang bảng con cùng tên rồi xóa cột (cột NOT NULL không mặc định sẽ chặn câu insert mới)."""
+    -> chép sang bảng con cùng tên (details -> cột cause / auto_actions của audit) rồi xóa cột (cột NOT NULL không
+    mặc định sẽ chặn câu insert mới)."""
     cot_incident = _cot(db, "incident")
     if "evidence" in cot_incident or "analysis" in cot_incident:
         for row in [dict(r) for r in db.execute("select * from incident")]:
@@ -189,13 +212,35 @@ def _tach_cot_json_cu(db: sqlite3.Connection) -> None:
     cot_audit = _cot(db, "audit")
     if "details" in cot_audit:
         for audit in db.execute("select audit_id, details from audit").fetchall():
-            _ghi_detail(db, audit["audit_id"], json.loads(audit["details"] or "{}"))
+            if cot := _cot_details(json.loads(audit["details"] or "{}")):
+                db.execute(
+                    f"update audit set {', '.join(f'{c} = ?' for c in cot)} where audit_id = ?",
+                    (*map(_gia_tri_sqlite, cot.values()), audit["audit_id"]),
+                )
         db.execute("alter table audit drop column details")
+
+
+# Cột đã bỏ (cùng incident_xoa_cot_suy_ra.sql): audit.actor = he_thong hoặc incident.decided_by;
+# analysis.sample_count / limitation / priority / overdue = incident_tables.KHOA_SUY_RA, KHOA_HITL_SUY_RA;
+# analysis.previous_deadline / detection_raised_at không ai đọc.
+_COT_SUY_RA_CU = {
+    "audit": ("actor",),
+    "analysis": ("sample_count", "limitation", "priority", "overdue", "previous_deadline", "detection_raised_at"),
+}
+
+
+def _xoa_cot_suy_ra(db: sqlite3.Connection) -> None:
+    """File SQLite tạo trước khi bỏ các cột tính lại được (actor NOT NULL sẽ chặn câu insert mới)."""
+    for bang, cac_cot in _COT_SUY_RA_CU.items():
+        co = _cot(db, bang)
+        for cot in cac_cot:
+            if cot in co:
+                db.execute(f"alter table {bang} drop column {cot}")
 
 
 def _chep_bang_cu(db: sqlite3.Connection) -> None:
     """Chép su_co / su_co_audit của file SQLite cũ sang incident / audit khi incident còn trống."""
-    bang = {r["name"] for r in db.execute("select name from sqlite_master where type = 'table'")}
+    bang = _bang(db)
     if "su_co" not in bang or db.execute("select 1 from incident limit 1").fetchone():
         return
     for su_co in [dict(r) for r in db.execute("select * from su_co order by id")]:
@@ -223,14 +268,8 @@ def _chep_bang_cu(db: sqlite3.Connection) -> None:
     if "su_co_audit" in bang:
         for cu in db.execute("select * from su_co_audit order by id").fetchall():
             details = {k: v for k, v in json.loads(cu["du_lieu"] or "{}").items() if k not in KHOA_AUDIT_CU_TRUNG}
-            dong = {
-                "audit_id": cu["id"],
-                "incident_id": cu["su_co_id"],
-                "action": cu["hanh_dong"],
-                "actor": cu["nguoi_thuc_hien"],
-            }
-            _chen(db, "audit", dong)
-            _ghi_detail(db, cu["id"], details)
+            dong = {"audit_id": cu["id"], "incident_id": cu["su_co_id"], "action": cu["hanh_dong"]}
+            _chen(db, "audit", {**dong, **_cot_details(details)})
 
 
 @contextmanager
@@ -240,7 +279,9 @@ def _connect(path: str) -> Iterator[sqlite3.Connection]:
         db.row_factory = sqlite3.Row
         db.execute("pragma foreign_keys = on")
         db.executescript(SCHEMA)
+        _gop_detail_vao_audit(db)
         _tach_cot_json_cu(db)
+        _xoa_cot_suy_ra(db)
         _chep_bang_cu(db)
         db.commit()  # chép bảng cũ (nếu có) xong trước "begin immediate" của các hàm ghi
         yield db
@@ -276,19 +317,19 @@ def _doc_mot(db: sqlite3.Connection, incident_id: int) -> dict | None:
     return rows[0] if rows else None
 
 
-def ghi_audit(path: str, incident_id: int, action: str, actor: str, details: dict) -> None:
+def ghi_audit(path: str, incident_id: int, action: str, details: dict) -> None:
     """Một dòng audit không đi kèm thay đổi incident (vd lệnh tự chạy khi sự cố đang chờ được nâng mức).
-    details: {"nguyen_nhan", "hanh_dong_tu_dong"} -> dòng detail."""
+    details: {"nguyen_nhan", "hanh_dong_tu_dong"} -> cột cause / auto_actions của audit."""
     with _connect(path) as db:
-        _audit(db, incident_id, action, actor, details)
+        _audit(db, incident_id, action, details)
 
 
-def create(path: str, row: dict, actor: str, audit: dict | None = None) -> dict:
+def create(path: str, row: dict, audit: dict | None = None) -> dict:
     """row: cột của incident và dòng các bảng con (khóa = tên bảng, incident_tables.luu_phan_tich)."""
     with _connect(path) as db:
         incident_id = _chen(db, "incident", {cot: row[cot] for cot in _COT_TAO if cot in row})
         _ghi_bang_con(db, incident_id, _chi_bang_con(row))
-        _audit(db, incident_id, "tao_su_co", actor, audit or {})
+        _audit(db, incident_id, "tao_su_co", audit or {})
         return _doc_mot(db, incident_id)
 
 
@@ -373,7 +414,6 @@ def decide(
     path: str,
     incident_id: int,
     action: str,
-    actor: str,
     build_patch: Callable[[dict | None, list[dict]], dict],
     recent_limit: int = 20,
 ) -> dict:
@@ -394,5 +434,5 @@ def decide(
             )
         patch = build_patch(row, recent_rows)
         _update(db, incident_id, patch)
-        _audit(db, incident_id, action, actor, {})
+        _audit(db, incident_id, action, {})
         return _doc_mot(db, incident_id)

@@ -24,6 +24,10 @@ def _lay_mau(state):
     ]
 
 
+# Câu giới hạn của mọi bản tóm tắt có số đo (bản LLM giữ câu của bản local). Không lưu DB: incident_store gán lại
+# khi đọc sự cố có bằng chứng, nên đổi câu này là đổi cho cả sự cố cũ.
+GIOI_HAN = "Bản tóm tắt chỉ mô tả số đo trong cửa sổ bằng chứng. Mức cảnh báo do bảng T1/T2/T3 xác định."
+
 _CAM_BIEN = (("nhiet_do", "nhiệt", "°C"), ("khoi", "khói", "ppm"), ("gas", "gas", "%LEL"), ("nuoc", "nước", "cm"))
 
 
@@ -60,7 +64,7 @@ def phan_tich_bang_chung(state):
     parts = [_mo_ta_cam_bien(samples, key, name, unit) for key, name, unit in _CAM_BIEN]
     so_mau = f"{len(samples)} số đo" if len(samples) > 1 else "1 số đo"
     result["nhan_dinh"] = f"{so_mau}: {', '.join(parts)}."
-    result["gioi_han"] = "Bản tóm tắt chỉ mô tả số đo trong cửa sổ bằng chứng. Mức cảnh báo do bảng T1/T2/T3 xác định."
+    result["gioi_han"] = GIOI_HAN
     return {"phan_tich": result}
 
 

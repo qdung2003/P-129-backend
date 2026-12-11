@@ -1,14 +1,14 @@
--- 3 bang con thay 3 cot jsonb cung ten: evidence (incident.evidence), analysis (incident.analysis), detail
--- (audit.details). Chay trong Supabase Dashboard -> SQL Editor, SAU incident.sql. Chep du lieu cu sang:
--- incident_bang_con_chep.sql.
+-- 2 bang con thay 2 cot jsonb cung ten cua incident: evidence (incident.evidence), analysis (incident.analysis).
+-- details cua audit (cot jsonb cu audit.details) la 2 cot cause, auto_actions cua audit (incident.sql; bang detail
+-- cu gop vao: incident_gop_detail_vao_audit.sql). Chay trong Supabase Dashboard -> SQL Editor, SAU incident.sql.
+-- Chep du lieu cu sang: incident_bang_con_chep.sql.
 --
 --   Bang       Dong                                   Nguon trong code (khoa tieng Viet, src/services/incident_tables.py)
 --   evidence   moi mau bang chung mot dong            bang_chung
 --   analysis   moi su co mot dong                     phan_tich, ke ca phan_tich.hitl va phan_tich.tu_van
---   detail     moi audit toi da mot dong              details cua audit (nguyen_nhan, hanh_dong_tu_dong)
 --
 -- phan_tich.phien_ban, hitl.muc_do, hitl.han_duyet_luc o cot version, severity, review_deadline cua incident.
--- 3 danh sach lenh cua phan_tich va details.hanh_dong_tu_dong la cot jsonb luu nguyen danh sach; NULL = khong
+-- 3 danh sach lenh cua phan_tich va audit.auto_actions la cot jsonb luu nguyen danh sach; NULL = khong
 -- co khoa (su co cu, code suy ra de xuat / ket qua). Moi khoa ngoai xoa theo (on delete cascade).
 --
 -- Mau bang chung la BAN CHEP so do luc mo / gop su co, KHONG tham chieu sensor_data_second / incident_second:
@@ -16,7 +16,7 @@
 --
 -- Ghi incident + bang con trong MOT giao dich qua cac ham incident_create / incident_update_pending (tao, cap
 -- nhat su co dang cho, quyet dinh cua BQL) va audit_create (PostgREST /rpc). Chi service role goi duoc cac ham;
--- RLS bat, khong policy cho anon. Cot jsonb cu da xoa ngay 2026-12-11 (incident_xoa_cot_jsonb_cu.sql).
+-- RLS bat, khong policy cho anon, anon / authenticated khong co quyen tren bang. Cot jsonb cu da xoa ngay 2026-12-11 (incident_xoa_cot_jsonb_cu.sql).
 --
 -- Chay lai van an toan: bang IF NOT EXISTS (KHONG sua bang da co), ham CREATE OR REPLACE.
 
@@ -42,22 +42,19 @@ create table if not exists public.evidence (
     primary key (incident_id, position)
 );
 
--- Cot NULL = khong co khoa do trong phan_tich.
+-- Cot NULL = khong co khoa do trong phan_tich. so_mau, gioi_han, hitl.muc_uu_tien, hitl.qua_han_duyet khong luu:
+-- backend tinh khi doc (so mau evidence; cau co dinh khi co bang chung; khan_cap khi severity khan_cap hoac co
+-- escalated_at; review_deadline NULL). hitl.han_duyet_truoc / hitl.nang_muc_phat_hien_luc da bo (khong ai doc).
+-- DB tao truoc 2026-12-11 con cot cua cac khoa nay: incident_xoa_cot_suy_ra.sql.
 create table if not exists public.analysis (
     incident_id         bigint primary key references public.incident(id) on delete cascade,
     source              text,         -- nguon: local | llm | local_du_phong
     summary             text,         -- nhan_dinh
     base_summary        text,         -- nhan_dinh_co_ban: ban local, cu dan chi xem ban nay
-    limitation          text,         -- gioi_han
-    sample_count        integer check (sample_count >= 0),                     -- so_mau
     detection_reason    text,         -- ly_do_phat_hien
     anomaly             text,         -- do_la: cau do la so voi chinh vi tri, chi BQL thay
-    priority            text check (priority in ('cao', 'khan_cap')),          -- hitl.muc_uu_tien
     wait_seconds        integer check (wait_seconds > 0),                      -- hitl.thoi_gian_cho_giay
-    overdue             boolean,      -- hitl.qua_han_duyet
-    previous_deadline   timestamptz,  -- hitl.han_duyet_truoc
     escalated_at        timestamptz,  -- hitl.leo_thang_luc
-    detection_raised_at timestamptz,  -- hitl.nang_muc_phat_hien_luc
     manager_notice      text,         -- hitl.thong_bao_bql
     advice_source       text,         -- tu_van.nguon: template | llm
     advice_severity     text check (advice_severity in ('cao', 'khan_cap')),  -- tu_van.muc_do
@@ -70,22 +67,14 @@ create table if not exists public.analysis (
     execution_actions   jsonb check (jsonb_typeof(execution_actions) = 'array')   -- ket_qua_hanh_dong
 );
 
--- Chi co dong khi audit co nguyen nhan / lenh tu chay (tao_su_co neu co lenh, tu_dong_thuc_thi). luc cua tung
--- lenh = gio cua dong tu_dong_thuc_thi (audit khong co cot thoi gian).
-create table if not exists public.detail (
-    audit_id     bigint primary key references public.audit(audit_id) on delete cascade,
-    cause        text check (cause in ('nang_muc', 'them_loai_su_co')),  -- nguyen_nhan
-    auto_actions jsonb check (jsonb_typeof(auto_actions) = 'array')      -- hanh_dong_tu_dong
-);
-
 alter table public.evidence enable row level security;
 alter table public.analysis enable row level security;
-alter table public.detail   enable row level security;
+-- Nhu incident.sql: thu moi quyen mac dinh cua anon / authenticated, chi service role dung hai bang nay.
+revoke all on table public.evidence, public.analysis from anon, authenticated;
 
 comment on table public.evidence is 'Sự cố HITL: bằng chứng, mỗi mẫu số đo một dòng (bản chép lúc mở / gộp sự cố).';
 comment on table public.analysis is
     'Sự cố HITL: phân tích, chờ duyệt (hitl), tư vấn và các danh sách lệnh; mỗi sự cố một dòng.';
-comment on table public.detail is 'Audit: nguyên nhân và lệnh tự chạy ghi kèm một dòng audit.';
 
 
 -- ============================================================
@@ -93,14 +82,14 @@ comment on table public.detail is 'Audit: nguyên nhân và lệnh tự chạy g
 -- ============================================================
 
 -- Ban ghi incident kem bang con, cung dang GET select=<cot>,evidence(*),analysis(*) cua PostgREST: evidence la
--- mang theo position, analysis la object hoac null (bo cot jsonb cu).
+-- mang theo position, analysis la object hoac null.
 create or replace function public.incident_full(p_id bigint)
 returns jsonb
 language sql
 stable
 set search_path = ''
 as $$
-    select (to_jsonb(i) - 'evidence' - 'analysis') || jsonb_build_object(
+    select to_jsonb(i) || jsonb_build_object(
         'evidence', coalesce(
             (select jsonb_agg(to_jsonb(t) order by t.position)
              from public.evidence as t where t.incident_id = i.id), '[]'::jsonb),
@@ -133,13 +122,13 @@ begin
     if p_children ? 'analysis' then
         delete from public.analysis where incident_id = p_id;
         insert into public.analysis
-               (incident_id, source, summary, base_summary, limitation, sample_count, detection_reason, anomaly,
-                priority, wait_seconds, overdue, previous_deadline, escalated_at, detection_raised_at,
+               (incident_id, source, summary, base_summary, detection_reason, anomaly,
+                wait_seconds, escalated_at,
                 manager_notice, advice_source, advice_severity, incident_types, explanation, resident_guidance,
                 extra_guidance, suggested_actions, auto_actions, execution_actions)
-        select p_id, r.source, r.summary, r.base_summary, r.limitation, r.sample_count, r.detection_reason,
-               r.anomaly, r.priority, r.wait_seconds, r.overdue, r.previous_deadline, r.escalated_at,
-               r.detection_raised_at, r.manager_notice, r.advice_source, r.advice_severity, r.incident_types,
+        select p_id, r.source, r.summary, r.base_summary, r.detection_reason,
+               r.anomaly, r.wait_seconds, r.escalated_at,
+               r.manager_notice, r.advice_source, r.advice_severity, r.incident_types,
                r.explanation, r.resident_guidance, r.extra_guidance, r.suggested_actions, r.auto_actions,
                r.execution_actions
         from jsonb_populate_recordset(null::public.analysis, p_children -> 'analysis') as r;
@@ -209,8 +198,8 @@ begin
 end;
 $$;
 
--- Mot dong audit kem dong detail. p_audit: incident_id, action, actor; p_detail: cot cause, auto_actions (khong
--- can audit_id; NULL = khong co dong detail). Tra audit_id.
+-- Mot dong audit. p_audit: incident_id, action (khoa khac bo qua); p_detail: cot cause, auto_actions (details cua
+-- audit; ten tham so giu tu bang detail cu de backend goi khong doi; NULL / khong phai object = de trong). Tra audit_id.
 create or replace function public.audit_create(p_audit jsonb, p_detail jsonb default null)
 returns bigint
 language plpgsql
@@ -219,14 +208,11 @@ as $$
 declare
     v_id bigint;
 begin
-    insert into public.audit (incident_id, action, actor)
-    values ((p_audit ->> 'incident_id')::bigint, p_audit ->> 'action', p_audit ->> 'actor')
+    insert into public.audit (incident_id, action, cause, auto_actions)
+    select (p_audit ->> 'incident_id')::bigint, p_audit ->> 'action', r.cause, r.auto_actions
+    from jsonb_populate_record(null::public.audit,
+                               case when jsonb_typeof(p_detail) = 'object' then p_detail else '{}'::jsonb end) as r
     returning audit_id into v_id;
-    if jsonb_typeof(p_detail) = 'object' then
-        insert into public.detail (audit_id, cause, auto_actions)
-        select v_id, r.cause, r.auto_actions
-        from jsonb_populate_record(null::public.detail, p_detail) as r;
-    end if;
     return v_id;
 end;
 $$;

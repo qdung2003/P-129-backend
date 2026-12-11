@@ -1,11 +1,11 @@
--- Chep du lieu cu (cot jsonb incident.evidence, incident.analysis, audit.details) sang 3 bang con cung ten.
--- Chay SAU incident_bang_con.sql. Khong sua / xoa cot jsonb cu (xoa o incident_xoa_cot_jsonb_cu.sql; sau buoc
--- do file nay khong chay duoc nua).
+-- Chep du lieu cu (cot jsonb incident.evidence, incident.analysis, audit.details) sang 2 bang con cung ten va 2 cot
+-- cause / auto_actions cua audit. Chay SAU incident.sql va incident_bang_con.sql. Khong sua / xoa cot jsonb cu (xoa o
+-- incident_xoa_cot_jsonb_cu.sql; sau buoc do file nay khong chay duoc nua).
 --
 -- Chay lai van an toan, chi chep phan chua chep:
 --   - evidence: su co chua co dong evidence;
 --   - analysis: su co chua co dong analysis (backend moi luon ghi dong nay khi tao su co);
---   - detail: audit chua co dong detail.
+--   - audit: dong chua co cause lan auto_actions.
 -- Chay mot lan truoc khi deploy backend moi, va mot lan sau khi deploy de lay su co backend cu tao trong luc
 -- cho. Su co da chep ma backend cu con sua (truoc khi deploy xong) thi ban sua do KHONG duoc chep lai.
 --
@@ -42,24 +42,18 @@ where not exists (select 1 from public.evidence as e where e.incident_id = i.id)
 
 -- analysis khong phai object -> {} (moi cot NULL).
 insert into public.analysis
-       (incident_id, source, summary, base_summary, limitation, sample_count, detection_reason, anomaly,
-        priority, wait_seconds, overdue, previous_deadline, escalated_at, detection_raised_at,
+       (incident_id, source, summary, base_summary, detection_reason, anomaly,
+        wait_seconds, escalated_at,
         manager_notice, advice_source, advice_severity, incident_types, explanation, resident_guidance,
         extra_guidance, suggested_actions, auto_actions, execution_actions)
 select i.id,
        x.a ->> 'nguon',
        x.a ->> 'nhan_dinh',
        x.a ->> 'nhan_dinh_co_ban',
-       x.a ->> 'gioi_han',
-       (x.a ->> 'so_mau')::numeric::integer,
        x.a ->> 'ly_do_phat_hien',
        x.a ->> 'do_la',
-       x.a -> 'hitl' ->> 'muc_uu_tien',
        (x.a -> 'hitl' ->> 'thoi_gian_cho_giay')::numeric::integer,
-       (x.a -> 'hitl' ->> 'qua_han_duyet')::boolean,
-       (x.a -> 'hitl' ->> 'han_duyet_truoc')::timestamptz,
        (x.a -> 'hitl' ->> 'leo_thang_luc')::timestamptz,
-       (x.a -> 'hitl' ->> 'nang_muc_phat_hien_luc')::timestamptz,
        x.a -> 'hitl' ->> 'thong_bao_bql',
        x.a -> 'tu_van' ->> 'nguon',
        x.a -> 'tu_van' ->> 'muc_do',
@@ -79,12 +73,12 @@ cross join lateral (
 ) as x(a)
 where not exists (select 1 from public.analysis as t where t.incident_id = i.id);
 
-insert into public.detail (audit_id, cause, auto_actions)
-select a.audit_id,
+update public.audit as a
+set (cause, auto_actions) = (
        a.details ->> 'nguyen_nhan',
        case when jsonb_typeof(a.details -> 'hanh_dong_tu_dong') = 'array' then a.details -> 'hanh_dong_tu_dong' end
-from public.audit as a
+    )
 where (a.details ->> 'nguyen_nhan' is not null or jsonb_typeof(a.details -> 'hanh_dong_tu_dong') = 'array')
-  and not exists (select 1 from public.detail as t where t.audit_id = a.audit_id);
+  and a.cause is null and a.auto_actions is null;
 
 commit;
