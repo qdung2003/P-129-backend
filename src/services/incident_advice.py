@@ -1,6 +1,6 @@
 """Tư vấn và lệnh của sự cố trong luồng tự động (incident_pipeline, incident_store).
 
-Mỗi sự cố mang các khóa sau trong phan_tich (cột analysis của bảng incident, không thêm cột):
+Mỗi sự cố mang các khóa sau trong phan_tich (khi lưu: bảng analysis, incident_tables.py):
 
 - tu_van: loại sự cố (chỉ từ cảm biến ở mức cao nhất, llm_advisor.incidents_of), giải thích cho
   BQL, hướng dẫn cư dân soạn sẵn theo loại sự cố và hướng dẫn bổ sung do LLM viết.
@@ -224,10 +224,11 @@ def ap_dung_tu_van_llm(
 
 def hanh_dong_da_chay(rows: Iterable[dict[str, Any]], since: datetime) -> set[str]:
     """Lệnh đã thực thi (tự động hoặc được duyệt) từ `since`, đọc từ bản ghi incident thô của một căn
-    (tên cột tiếng Anh: analysis, execution_result, decided_at)."""
+    (tên cột tiếng Anh: execution_result, decided_at) kèm phan_tich đã ghép ở khóa "phan_tich"
+    (incident_store._kem_phan_tich)."""
     da_chay: set[str] = set()
     for row in rows:
-        phan_tich = row.get("analysis") if isinstance(row.get("analysis"), dict) else {}
+        phan_tich = row.get("phan_tich") if isinstance(row.get("phan_tich"), dict) else {}
         for item in [*(phan_tich.get("hanh_dong_tu_dong") or []), *(phan_tich.get("ket_qua_hanh_dong") or [])]:
             luc = _doc_thoi_gian(item.get("luc"))
             if item.get("ket_qua") == "da_thuc_thi" and luc is not None and luc >= since:

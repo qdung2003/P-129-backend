@@ -1,6 +1,7 @@
 -- Chep du lieu bang cu su_co / su_co_audit sang incident / audit (tao bang: incident.sql). Giu nguyen id
 -- de link /su_co/{id} van dung (su_co.id -> incident.id, su_co_audit.id / su_co_id -> audit.audit_id /
 -- incident_id); hai bang cu khong bi sua.
+-- Chep vao cot jsonb evidence / analysis / details: chi chay duoc truoc incident_xoa_cot_jsonb_cu.sql.
 --
 -- Cot cu (tieng Viet) -> cot moi (tieng Anh):
 --   incident: can_ho -> apartment_id, trang_thai -> status, bang_chung -> evidence, phan_tich -> analysis,

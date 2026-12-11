@@ -134,7 +134,7 @@ def tao_phan_tich(
     do_la: str | None = None,
     tu_van: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Phân tích local + dữ liệu luồng duyệt, lưu chung trong phan_tich (cột analysis của incident).
+    """Phân tích local + dữ liệu luồng duyệt, lưu chung trong phan_tich (bảng analysis, incident_tables.py).
 
     do_la: câu độ lạ so với chính vị trí (docs/detection_architecture.md mục 4.4), chỉ BQL thấy.
     tu_van: các khóa tư vấn / lệnh từ incident_advice.tu_van_ban_dau.
