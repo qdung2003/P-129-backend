@@ -6,7 +6,8 @@
 --                              tao_su_co khong lenh (da co trong incident: created_at, status, decided_at,
 --                              decided_by); CHECK action chi con tao_su_co / tu_dong_thuc_thi.
 --   ham audit_create         : backend ghi audit trong incident_create / incident_update_pending (audit_append).
--- Chi can cho DB tao tu ban cu (truoc 2026-12-11); incident.sql / incident_bang_con.sql hien tai da theo dang moi.
+-- Chi can cho DB tao tu ban cu (truoc 2026-12-11). Da chay tren Supabase ngay 2026-12-11; sau
+-- incident_tach_lenh.sql (audit khong con cot auto_actions) file nay khong chay lai duoc nua.
 --
 -- Thu tu:
 --   1. Chay lai incident_bang_con.sql: ham ban moi (audit_append; incident_full tra them audit; khong ghi 2 cot

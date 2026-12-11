@@ -28,9 +28,6 @@ from src.agents.tools.llm_advisor import Advice, incidents_of, mo_ta_ly_do, temp
 from src.models.schemas import KetQuaBuoc3, MucNguyHiem, ten_vi_tri
 
 GIAY_BO_QUA_LAP_LAI = 300
-# Sự cố tạo trước khi có danh sách đề xuất (phan_tich không có hanh_dong_de_xuat) chỉ đề xuất chuông
-# mô phỏng của căn hộ, tương ứng lệnh kích chuông khu trong action_policy.
-HANH_DONG_SU_CO_CU = "kich_chuong_khu"
 DE_XUAT_DA_THAY_DOI = "de_xuat_da_thay_doi"
 
 MUC = {"cao": MucNguyHiem.CAO, "khan_cap": MucNguyHiem.KHAN_CAP}
@@ -162,7 +159,7 @@ def them_loai_su_co(
     cho_duyet = proposable_actions(loai_su_co)
     if muc == MucNguyHiem.KHAN_CAP:
         cho_duyet -= auto_actions(loai_su_co)
-    de_xuat = [item for item in de_xuat_cua(phan_tich) if item["ten_hanh_dong"] in cho_duyet]
+    de_xuat = [item for item in phan_tich.get("hanh_dong_de_xuat") or [] if item["ten_hanh_dong"] in cho_duyet]
     co_san = {item["ten_hanh_dong"] for item in de_xuat}
     for ten, ly_do_lenh in template_for(moi, [], muc).actions:
         if ten in cho_duyet and ten not in co_san:
@@ -222,8 +219,8 @@ def ap_dung_tu_van_llm(
 
 def hanh_dong_da_chay(rows: Iterable[dict[str, Any]], since: datetime) -> set[str]:
     """Lệnh đã thực thi (tự động hoặc được duyệt) từ `since`, đọc từ bản ghi incident thô của một căn
-    (tên cột tiếng Anh: execution_result, decided_at) kèm phan_tich đã ghép ở khóa "phan_tich"
-    (incident_store._kem_phan_tich)."""
+    kèm phan_tich đã ghép ở khóa "phan_tich" (incident_store._kem_phan_tich): lệnh tự chạy ở audit, kết quả
+    duyệt ở command (sự cố cũ đã được ghi sẵn kết quả lúc chuyển đổi, incident_tach_lenh.sql)."""
     da_chay: set[str] = set()
     for row in rows:
         phan_tich = row.get("phan_tich") if isinstance(row.get("phan_tich"), dict) else {}
@@ -231,10 +228,6 @@ def hanh_dong_da_chay(rows: Iterable[dict[str, Any]], since: datetime) -> set[st
             luc = _doc_thoi_gian(item.get("luc"))
             if item.get("ket_qua") == "da_thuc_thi" and luc is not None and luc >= since:
                 da_chay.add(item["ten_hanh_dong"])
-        if "ket_qua_hanh_dong" not in phan_tich and row.get("execution_result") == "da_thuc_thi":
-            luc = _doc_thoi_gian(row.get("decided_at"))
-            if luc is not None and luc >= since:
-                da_chay.add(HANH_DONG_SU_CO_CU)
     return da_chay
 
 
@@ -269,30 +262,6 @@ def ket_qua_duyet(
 # ============================================================
 # Đọc bản ghi
 # ============================================================
-
-
-def de_xuat_cua(phan_tich: dict[str, Any]) -> list[dict[str, Any]]:
-    de_xuat = phan_tich.get("hanh_dong_de_xuat")
-    if isinstance(de_xuat, list):
-        return de_xuat
-    return [{"ten_hanh_dong": HANH_DONG_SU_CO_CU, "ly_do": None}]
-
-
-def ket_qua_hanh_dong_cua(row: dict[str, Any], phan_tich: dict[str, Any]) -> list[dict[str, Any]]:
-    """Kết quả từng lệnh; `row` là bản ghi incident thô (tên cột tiếng Anh)."""
-    ket_qua = phan_tich.get("ket_qua_hanh_dong")
-    if isinstance(ket_qua, list):
-        return ket_qua
-    if row.get("execution_result"):  # sự cố cũ: một kết quả chung cho chuông mô phỏng
-        return [
-            {
-                "ten_hanh_dong": HANH_DONG_SU_CO_CU,
-                "ket_qua": row["execution_result"],
-                "ly_do": row.get("execution_reason"),
-                "luc": row.get("decided_at"),
-            }
-        ]
-    return []
 
 
 def ban_cho_cu_dan(su_co: dict[str, Any]) -> dict[str, Any]:

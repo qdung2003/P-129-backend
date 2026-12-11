@@ -11,12 +11,14 @@ from typing import Any
 from src.services.incident_tables import (
     BANG_CHUNG,
     BANG_SU_CO,
-    CHI_TIET,
     CHU,
     COT_INCIDENT,
     DANH_SACH_CHU,
-    DANH_SACH_JSON,
     DUNG_SAI,
+    KHOA_DE_XUAT,
+    KHOA_KET_QUA,
+    LENH,
+    LENH_TU_DONG,
     SO_NGUYEN,
     SO_THUC,
     TEN_AUDIT,
@@ -26,8 +28,8 @@ from src.services.incident_tables import (
     BangCon,
     dong_audit,
     dong_bang_chung,
+    dong_lenh,
     luu_phan_tich,
-    tach_details,
 )
 
 _KIEU_SQLITE = {
@@ -38,27 +40,46 @@ _KIEU_SQLITE = {
     THOI_DIEM: "text",
     THOI_DIEM_MAU: "text",
     DANH_SACH_CHU: "text",  # mảng JSON
-    DANH_SACH_JSON: "text",  # mảng JSON
 }
 
 
-def _tao_bang_con(bang: BangCon) -> str:
-    """create table của một bảng con, dựng từ incident_tables (cùng cột với incident_bang_con.sql). Cột thời
-    điểm phải đọc được bằng julianday, như timestamptz của Postgres."""
-    dong = [f"{bang.khoa_ngoai} integer not null references incident(id) on delete cascade"]
-    if bang.nhieu_dong:
-        dong.append("position integer not null")
+def _dinh_nghia_cot(bang: BangCon) -> list[str]:
+    """Cột của bang (incident_tables) cho create table. Cột thời điểm phải đọc được bằng julianday, như timestamptz
+    của Postgres."""
+    dong = []
     for cot, (_, kieu) in bang.cot.items():
         rang_buoc = " not null" if cot in bang.bat_buoc else ""
         if kieu in (THOI_DIEM, THOI_DIEM_MAU):
             rang_buoc += f" check ({cot} is null or julianday({cot}) is not null)"
         dong.append(f"{cot} {_KIEU_SQLITE[kieu]}{rang_buoc}")
+    return dong
+
+
+def _tao_bang_con(bang: BangCon) -> str:
+    """create table của một bảng con, dựng từ incident_tables (cùng cột với incident_bang_con.sql)."""
+    dong = [f"{bang.khoa_ngoai} integer not null references incident(id) on delete cascade"]
+    if bang.nhieu_dong:
+        dong.append("position integer not null")
+    dong.extend(_dinh_nghia_cot(bang))
     dong.append(f"primary key ({bang.khoa_ngoai}{', position' if bang.nhieu_dong else ''})")
     return f"create table if not exists {bang.ten} (\n    " + ",\n    ".join(dong) + "\n);"
 
 
-# details của audit (incident_tables.CHI_TIET): cột cause / auto_actions của audit, NULL = không có.
-_COT_DETAILS = ",\n    ".join(f"{cot} {_KIEU_SQLITE[kieu]}" for cot, (_, kieu) in CHI_TIET.cot.items())
+# audit: mỗi lệnh tự chạy một dòng (cột lệnh: incident_tables.LENH_TU_DONG), như incident.sql. Một câu lệnh (không
+# executescript) để dựng lại bảng trong giao dịch chuyển file cũ (_audit_moi_lenh_mot_dong).
+_TAO_AUDIT = (
+    "create table if not exists audit (\n    "
+    + ",\n    ".join(
+        [
+            "audit_id integer primary key",
+            "incident_id integer not null references incident(id)",
+            "action text not null",
+            "cause text",
+            *_dinh_nghia_cot(LENH_TU_DONG),
+        ]
+    )
+    + "\n);"
+)
 
 SCHEMA = "\n".join(
     [
@@ -78,21 +99,15 @@ create table if not exists incident (
     execution_reason text
 );
 create index if not exists incident_status_id on incident (status, id desc);
-create index if not exists incident_apartment_id_id on incident (apartment_id, id desc);
-create table if not exists audit (
-    audit_id integer primary key,
-    incident_id integer not null references incident(id),
-    action text not null,
-    """
-        + _COT_DETAILS
-        + "\n);",
+create index if not exists incident_apartment_id_id on incident (apartment_id, id desc);""",
+        _TAO_AUDIT,
         *(_tao_bang_con(bang) for bang in BANG_SU_CO),
     ]
 )
 # Cùng tên bảng / cột tiếng Anh với backend/src/sql/incident.sql và incident_bang_con.sql; giá trị vẫn tiếng
 # Việt. Bản ghi thô (row) mang mỗi bảng con ở khóa trùng tên bảng như PostgREST trả (incident_tables.py):
-# analysis là một dòng hoặc None, evidence là danh sách dòng theo position, audit là danh sách dòng (chỉ lệnh tự
-# chạy). audit không có cột thời gian: giờ = luc của từng lệnh trong audit.auto_actions.
+# analysis là một dòng hoặc None, evidence / command là danh sách dòng theo position, audit là danh sách dòng theo
+# audit_id (mỗi lệnh tự chạy một dòng).
 
 # Cột ghi khi tạo sự cố (row của incident_store còn có thể kèm khóa khác, vd trong test).
 _COT_TAO = tuple(cot for cot in COT_INCIDENT if cot != "id")
@@ -168,61 +183,93 @@ def _ghi_bang_con(db: sqlite3.Connection, incident_id: int, con: dict[str, list[
         _chen(db, TEN_AUDIT, {"incident_id": incident_id, **dong})
 
 
-def _cot_details(details: dict) -> dict[str, Any]:
-    """details của audit -> cột cause / auto_actions (rỗng khi không có nguyên nhân / lệnh)."""
-    return tach_details(details) or {}
-
-
 # ============================================================
 # File SQLite cũ
 # ============================================================
 
-# audit chỉ giữ dòng có lệnh tự chạy (incident_bo_cot_trung.sql trên Supabase).
-_XOA_AUDIT_KHONG_LENH = "delete from audit where auto_actions is null or auto_actions = '[]'"
+# Lệnh code từng suy ra cho sự cố tạo trước khi có danh sách lệnh (chuông mô phỏng của căn hộ = lệnh kích chuông khu
+# trong action_policy); incident_tach_lenh.sql ghi sẵn cùng giá trị trên Supabase.
+HANH_DONG_SU_CO_CU = "kich_chuong_khu"
 
 
-def _gop_detail_vao_audit(db: sqlite3.Connection) -> None:
-    """File SQLite tạo trước khi gộp bảng detail vào audit: thêm cột cause / auto_actions cho audit, chép dòng của
-    detail sang theo audit_id rồi xóa bảng (incident_gop_detail_vao_audit.sql trên Supabase); dòng audit không có
-    lệnh bị xóa (incident_bo_cot_trung.sql)."""
-    co = _cot(db, "audit")
-    for cot, (_, kieu) in CHI_TIET.cot.items():
-        if cot not in co:
-            db.execute(f"alter table audit add column {cot} {_KIEU_SQLITE[kieu]}")
-    if "detail" in _bang(db):
-        cot = list(CHI_TIET.cot)
-        db.execute(
-            f"update audit set ({', '.join(cot)}) = (select {', '.join(f'd.{c}' for c in cot)} from detail as d"
-            " where d.audit_id = audit.audit_id) where audit_id in (select audit_id from detail)"
-        )
+def _bu_lenh_su_co_cu(phan_tich: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """phan_tich của sự cố lưu trước khi tách bảng command, kèm đủ 2 danh sách lệnh: danh sách thiếu (không phải mảng)
+    thì ghi sẵn giá trị code từng suy ra: đề xuất = chuông khu; kết quả = một kết quả chung execution_result /
+    execution_reason / decided_at của incident khi đã có kết quả. Kết quả kiểu cũ ghi giờ ở thoi_gian thay vì luc."""
+    phan_tich = dict(phan_tich)
+    if not isinstance(phan_tich.get(KHOA_DE_XUAT), list):
+        phan_tich[KHOA_DE_XUAT] = [{"ten_hanh_dong": HANH_DONG_SU_CO_CU, "ly_do": None}]
+    ket_qua = phan_tich.get(KHOA_KET_QUA)
+    if isinstance(ket_qua, list):
+        phan_tich[KHOA_KET_QUA] = [
+            {k: v for k, v in muc.items() if k != "thoi_gian"} | {"luc": muc.get("luc", muc.get("thoi_gian"))}
+            for muc in ket_qua
+            if isinstance(muc, dict)
+        ]
+    elif row.get("execution_result"):
+        phan_tich[KHOA_KET_QUA] = [
+            {
+                "ten_hanh_dong": HANH_DONG_SU_CO_CU,
+                "ket_qua": row["execution_result"],
+                "ly_do": row.get("execution_reason"),
+                "luc": row.get("decided_at"),
+            }
+        ]
+    else:
+        phan_tich[KHOA_KET_QUA] = []
+    return phan_tich
+
+
+def _chen_audit(db: sqlite3.Connection, incident_id: int, action: str, lenh: list, nguyen_nhan: str | None = None):
+    for dong in dong_audit(action, lenh, nguyen_nhan):
+        _chen(db, TEN_AUDIT, {"incident_id": incident_id, **dong})
+
+
+def _lenh_audit_cu(dong: dict[str, Any]) -> tuple[str | None, list[dict[str, Any]]]:
+    """Dòng audit kiểu cũ -> (nguyen_nhan, lệnh): cột cause / auto_actions (JSON), hoặc cột details (JSON) cũ hơn."""
+    if dong.get("cause") is not None or dong.get("auto_actions") is not None:
+        return dong.get("cause"), json.loads(dong["auto_actions"]) if dong.get("auto_actions") else []
+    details = json.loads(dong.get("details") or "{}")
+    return details.get("nguyen_nhan"), details.get("hanh_dong_tu_dong") or []
+
+
+def _audit_moi_lenh_mot_dong(db: sqlite3.Connection) -> None:
+    """File SQLite tạo trước khi tách lệnh tự chạy (audit còn cột auto_actions, details, hoặc bảng detail riêng): dựng
+    lại audit mỗi lệnh một dòng, giữ thứ tự (incident_tach_lenh.sql trên Supabase); dòng không có lệnh (tạo / duyệt /
+    từ chối) bỏ, như incident_bo_cot_trung.sql."""
+    if "action_name" in _cot(db, "audit"):
+        return
+    bang = _bang(db)
+    detail = {r["audit_id"]: dict(r) for r in db.execute("select * from detail")} if "detail" in bang else {}
+    cu = [dict(r) for r in db.execute("select * from audit order by audit_id")]
+    db.execute("drop table audit")
+    if "detail" in bang:
         db.execute("drop table detail")
-        db.execute(_XOA_AUDIT_KHONG_LENH)
+    db.execute(_TAO_AUDIT)
+    for dong in cu:
+        nguyen_nhan, lenh = _lenh_audit_cu({**dong, **detail.get(dong["audit_id"], {})})
+        _chen_audit(db, dong["incident_id"], dong["action"], lenh, nguyen_nhan)
 
 
 def _bu_audit_lenh_tu_dong(db: sqlite3.Connection, lenh_theo_su_co: dict[int, list[dict[str, Any]]]) -> None:
-    """Sự cố có lệnh tự chạy trong phan_tich cũ mà audit chưa có dòng lệnh nào: thêm một dòng tao_su_co mang các
-    lệnh đó (hanh_dong_tu_dong chỉ còn lưu ở audit)."""
+    """Sự cố có lệnh tự chạy trong phan_tich cũ mà audit chưa có dòng nào: thêm các lệnh đó với action tao_su_co
+    (hanh_dong_tu_dong chỉ còn lưu ở audit)."""
     for incident_id, lenh in lenh_theo_su_co.items():
-        co_lenh = db.execute(
-            "select 1 from audit where incident_id = ? and auto_actions is not null and auto_actions <> '[]'",
-            (incident_id,),
-        ).fetchone()
-        if lenh and not co_lenh:
-            _chen(db, TEN_AUDIT, {"incident_id": incident_id, **dong_audit("tao_su_co", lenh)})
+        if lenh and not db.execute("select 1 from audit where incident_id = ?", (incident_id,)).fetchone():
+            _chen_audit(db, incident_id, "tao_su_co", lenh)
 
 
 def _tach_cot_json_cu(db: sqlite3.Connection) -> None:
-    """File SQLite tạo trước khi có bảng con: incident còn cột evidence / analysis, audit còn cột details (JSON)
-    -> chép sang bảng con cùng tên (details -> cột cause / auto_actions của audit) rồi xóa cột (cột NOT NULL không
-    mặc định sẽ chặn câu insert mới). audit chỉ giữ dòng có lệnh tự chạy; lệnh chỉ có trong analysis cũ thì bù
-    một dòng audit."""
+    """File SQLite tạo trước khi có bảng con: incident còn cột evidence / analysis (JSON) -> chép sang bảng con rồi
+    xóa cột (cột NOT NULL không mặc định sẽ chặn câu insert mới). Lệnh tự chạy chỉ có trong analysis cũ thì bù dòng
+    audit; danh sách lệnh thiếu thì ghi sẵn (_bu_lenh_su_co_cu)."""
     lenh_cu: dict[int, list[dict[str, Any]]] = {}
     cot_incident = _cot(db, "incident")
     if "evidence" in cot_incident or "analysis" in cot_incident:
         for row in [dict(r) for r in db.execute("select * from incident")]:
             con: dict[str, Any] = {}
             if "analysis" in row:
-                phan_tich = json.loads(row["analysis"] or "{}")
+                phan_tich = _bu_lenh_su_co_cu(json.loads(row["analysis"] or "{}"), row)
                 lenh_cu[row["id"]] = list(phan_tich.get("hanh_dong_tu_dong") or [])
                 con.update(_chi_bang_con(luu_phan_tich(phan_tich)))
             if "evidence" in row:
@@ -231,16 +278,6 @@ def _tach_cot_json_cu(db: sqlite3.Connection) -> None:
         for cot in ("evidence", "analysis"):
             if cot in cot_incident:
                 db.execute(f"alter table incident drop column {cot}")
-    cot_audit = _cot(db, "audit")
-    if "details" in cot_audit:
-        for audit in db.execute("select audit_id, details from audit").fetchall():
-            if cot := _cot_details(json.loads(audit["details"] or "{}")):
-                db.execute(
-                    f"update audit set {', '.join(f'{c} = ?' for c in cot)} where audit_id = ?",
-                    (*map(_gia_tri_sqlite, cot.values()), audit["audit_id"]),
-                )
-        db.execute("alter table audit drop column details")
-        db.execute(_XOA_AUDIT_KHONG_LENH)
     _bu_audit_lenh_tu_dong(db, lenh_cu)
 
 
@@ -253,50 +290,76 @@ _COT_SUY_RA_CU = {
 }
 
 
-def _xoa_cot_suy_ra(db: sqlite3.Connection) -> None:
-    """File SQLite tạo trước khi bỏ các cột tính lại được (actor NOT NULL sẽ chặn câu insert mới)."""
-    for bang, cac_cot in _COT_SUY_RA_CU.items():
+def _xoa_cot(db: sqlite3.Connection, cot_cu: dict[str, tuple[str, ...]]) -> None:
+    for bang, cac_cot in cot_cu.items():
         co = _cot(db, bang)
         for cot in cac_cot:
             if cot in co:
                 db.execute(f"alter table {bang} drop column {cot}")
 
 
+def _xoa_cot_suy_ra(db: sqlite3.Connection) -> None:
+    """File SQLite tạo trước khi bỏ các cột tính lại được."""
+    _xoa_cot(db, _COT_SUY_RA_CU)
+
+
 # Cột bỏ vì trùng dữ liệu (cùng incident_bo_cot_trung.sql): analysis.advice_severity = severity,
-# analysis.auto_actions = ghép audit.auto_actions.
+# analysis.auto_actions = lệnh tự chạy ở audit.
 _COT_TRUNG_CU = {"analysis": ("advice_severity", "auto_actions")}
 
 
 def _bo_cot_trung(db: sqlite3.Connection) -> None:
     """File SQLite tạo trước khi bỏ cột trùng (analysis còn cột auto_actions): bù dòng audit cho lệnh chỉ có ở
-    analysis, xóa dòng audit không có lệnh, bỏ base_summary trùng summary (nguồn không phải llm), rồi xóa cột."""
+    analysis, bỏ base_summary trùng summary (nguồn không phải llm), rồi xóa cột."""
     if "auto_actions" in _cot(db, "analysis"):
         lenh = {
             r["incident_id"]: json.loads(r["auto_actions"])
             for r in db.execute("select incident_id, auto_actions from analysis where auto_actions is not null")
         }
-        db.execute(_XOA_AUDIT_KHONG_LENH)
         _bu_audit_lenh_tu_dong(db, lenh)
         db.execute(
             "update analysis set base_summary = null"
             " where coalesce(source, 'local') <> 'llm' and base_summary is summary"
         )
-    for bang, cac_cot in _COT_TRUNG_CU.items():
-        co = _cot(db, bang)
-        for cot in cac_cot:
-            if cot in co:
-                db.execute(f"alter table {bang} drop column {cot}")
+    _xoa_cot(db, _COT_TRUNG_CU)
+
+
+# Cột jsonb danh sách lệnh đã tách (cùng incident_tach_lenh.sql): analysis.suggested_actions / execution_actions ->
+# bảng command; audit.auto_actions -> cột lệnh của audit (SQLite dựng lại bảng audit, _audit_moi_lenh_mot_dong).
+_COT_LENH_CU = {"analysis": ("suggested_actions", "execution_actions"), "audit": ("auto_actions",)}
+
+
+def _tach_lenh_analysis(db: sqlite3.Connection) -> None:
+    """File SQLite tạo trước khi có bảng command (analysis còn 2 cột danh sách lệnh JSON): chép sang command, mỗi sự
+    cố (kể cả sự cố không có dòng analysis) ghi sẵn danh sách thiếu (_bu_lenh_su_co_cu), rồi xóa 2 cột."""
+    cot_analysis = _cot(db, "analysis")
+    if not set(_COT_LENH_CU["analysis"]) & cot_analysis:
+        return
+    analysis = {r["incident_id"]: dict(r) for r in db.execute("select * from analysis")}
+    for row in [dict(r) for r in db.execute("select * from incident")]:
+        if db.execute(f"select 1 from {LENH.ten} where incident_id = ?", (row["id"],)).fetchone():
+            continue
+        cu = analysis.get(row["id"], {})
+        phan_tich = {
+            khoa: json.loads(cu[cot])
+            for khoa, cot in ((KHOA_DE_XUAT, "suggested_actions"), (KHOA_KET_QUA, "execution_actions"))
+            if cu.get(cot) is not None
+        }
+        phan_tich = _bu_lenh_su_co_cu(phan_tich, row)
+        _ghi_bang_con(db, row["id"], {LENH.ten: dong_lenh(phan_tich[KHOA_DE_XUAT], phan_tich[KHOA_KET_QUA])})
+    _xoa_cot(db, {"analysis": _COT_LENH_CU["analysis"]})
 
 
 def _chep_bang_cu(db: sqlite3.Connection) -> None:
-    """Chép su_co / su_co_audit của file SQLite cũ sang incident / audit khi incident còn trống (audit: chỉ dòng có
-    lệnh tự chạy; lệnh chỉ có trong phan_tich cũ thì bù một dòng audit)."""
+    """Chép su_co / su_co_audit của file SQLite cũ sang incident / audit và các bảng con khi incident còn trống (audit:
+    chỉ lệnh tự chạy; lệnh chỉ có trong phan_tich cũ thì bù dòng audit; danh sách lệnh thiếu thì ghi sẵn)."""
     bang = _bang(db)
     if "su_co" not in bang or db.execute("select 1 from incident limit 1").fetchone():
         return
     lenh_cu: dict[int, list[dict[str, Any]]] = {}
     for su_co in [dict(r) for r in db.execute("select * from su_co order by id")]:
-        phan_tich = json.loads(su_co.get("phan_tich") or "{}")
+        ban_ghi = {moi: su_co[cu] for cu, moi in _DOI_TEN_COT_CU.items()}
+        phan_tich = _bu_lenh_su_co_cu(json.loads(su_co.get("phan_tich") or "{}"), ban_ghi)
         lenh_cu[su_co["id"]] = list(phan_tich.get("hanh_dong_tu_dong") or [])
         if su_co.get("phien_ban") is not None:  # su_co đã tách cột
             phan_tich["phien_ban"] = su_co["phien_ban"]
@@ -307,7 +370,6 @@ def _chep_bang_cu(db: sqlite3.Connection) -> None:
                     "muc_do": su_co["muc_do"],
                     "han_duyet_luc": su_co["han_duyet_luc"],
                 }
-        ban_ghi = {moi: su_co[cu] for cu, moi in _DOI_TEN_COT_CU.items()}
         luu = luu_phan_tich(phan_tich, json.loads(su_co.get("bang_chung") or "[]"))
         gio_tao = None
         if "su_co_audit" in bang:
@@ -321,10 +383,9 @@ def _chep_bang_cu(db: sqlite3.Connection) -> None:
     if "su_co_audit" in bang:
         for cu in db.execute("select * from su_co_audit order by id").fetchall():
             details = {k: v for k, v in json.loads(cu["du_lieu"] or "{}").items() if k not in KHOA_AUDIT_CU_TRUNG}
-            if not details.get("hanh_dong_tu_dong"):
-                continue
-            dong = {"audit_id": cu["id"], "incident_id": cu["su_co_id"], "action": cu["hanh_dong"]}
-            _chen(db, "audit", {**dong, **_cot_details(details)})
+            _chen_audit(
+                db, cu["su_co_id"], cu["hanh_dong"], details.get("hanh_dong_tu_dong") or [], details.get("nguyen_nhan")
+            )
     _bu_audit_lenh_tu_dong(db, lenh_cu)
 
 
@@ -335,10 +396,11 @@ def _connect(path: str) -> Iterator[sqlite3.Connection]:
         db.row_factory = sqlite3.Row
         db.execute("pragma foreign_keys = on")
         db.executescript(SCHEMA)
-        _gop_detail_vao_audit(db)
+        _audit_moi_lenh_mot_dong(db)
         _tach_cot_json_cu(db)
         _xoa_cot_suy_ra(db)
         _bo_cot_trung(db)
+        _tach_lenh_analysis(db)
         _chep_bang_cu(db)
         db.commit()  # chép bảng cũ (nếu có) xong trước "begin immediate" của các hàm ghi
         yield db
