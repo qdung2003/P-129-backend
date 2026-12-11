@@ -5,7 +5,8 @@
 --
 -- 2 bang con evidence, analysis (cua incident): incident_bang_con.sql, chay sau file nay. details cua audit la 2 cot
 -- cause, auto_actions cua audit (them ben duoi; bang detail cu gop vao: incident_gop_detail_vao_audit.sql).
--- DB tao truoc 2026-12-11 con 3 cot jsonb cu cung ten evidence / analysis / details: incident_xoa_cot_jsonb_cu.sql.
+-- DB tao truoc 2026-12-11 con 3 cot jsonb cu cung ten evidence / analysis / details: incident_xoa_cot_jsonb_cu.sql;
+-- con dong audit khong co lenh va CHECK action cu: incident_bo_cot_trung.sql.
 --
 -- Chi ten COT la tieng Anh: gia tri (cho_phe_duyet, dong_y...) van tieng Viet; API cua backend giu ten tieng Viet (incident_store._row_to_*).
 --
@@ -38,27 +39,26 @@ create table if not exists public.incident (
     execution_reason text
 );
 
--- Khong co cot nguoi lam: tao_su_co / tu_dong_thuc_thi la he_thong, dong_y / tu_choi la incident.decided_by.
--- DB tao truoc 2026-12-11 con cot actor: incident_xoa_cot_suy_ra.sql.
--- Khong co cot thoi gian: gio cua moi dong lay bang join theo incident_id:
---   tao_su_co         -> incident.created_at
---   dong_y / tu_choi  -> incident.decided_at (moi su co chi duoc quyet dinh mot lan)
---   tu_dong_thuc_thi  -> luc cua tung lenh trong audit.auto_actions
--- Thu tu cac dong cua mot su co: theo audit_id.
+-- Moi dong la mot lan lenh tu chay o muc Khan cap; la noi DUY NHAT luu phan_tich.hanh_dong_tu_dong (backend ghep
+-- auto_actions cua cac dong theo audit_id). Tao / duyet / tu choi KHONG ghi audit: da co trong incident (created_at;
+-- status, decided_at, decided_by). Ghi cung giao dich voi incident (ham incident_create / incident_update_pending,
+-- incident_bang_con.sql). DB tao truoc 2026-12-11 con dong dong_y / tu_choi / tao_su_co khong lenh:
+-- incident_bo_cot_trung.sql.
+-- Khong co cot nguoi lam (luon la he thong; DB cu con cot actor: incident_xoa_cot_suy_ra.sql) va cot thoi gian
+-- (gio = luc cua tung lenh trong auto_actions).
 create table if not exists public.audit (
     audit_id bigint generated always as identity primary key,
     incident_id bigint not null references public.incident(id) on delete cascade,
-    -- tu_dong_thuc_thi: lenh tu chay o muc Khan cap khi su co dang cho duoc nang muc / them loai.
+    -- tao_su_co: lenh tu chay luc mo su co; tu_dong_thuc_thi: lenh tu chay khi su co dang cho duoc nang muc / them loai.
     action text not null
-        check (action in ('tao_su_co', 'dong_y', 'tu_choi', 'tu_dong_thuc_thi'))
+        check (action in ('tao_su_co', 'tu_dong_thuc_thi'))
 );
 
--- details cua audit (src/services/incident_tables.py CHI_TIET), NULL = khong co: chi lenh tu chay ghi (tao_su_co neu
--- co lenh, tu_dong_thuc_thi kem nguyen nhan); dong_y / tu_choi de trong (quyet dinh doc tu incident). Mot cho dinh
--- nghia cho ca DB moi va DB cu (truoc day la bang detail).
+-- details cua audit (src/services/incident_tables.py CHI_TIET): cause chi co o tu_dong_thuc_thi. Mot cho dinh nghia
+-- cho ca DB moi va DB cu (truoc day la bang detail).
 alter table public.audit
     add column if not exists cause        text check (cause in ('nang_muc', 'them_loai_su_co')),  -- nguyen_nhan
-    add column if not exists auto_actions jsonb check (jsonb_typeof(auto_actions) = 'array');     -- hanh_dong_tu_dong
+    add column if not exists auto_actions jsonb not null check (jsonb_typeof(auto_actions) = 'array');  -- hanh_dong_tu_dong
 
 
 create index if not exists incident_status_id_idx
@@ -83,6 +83,6 @@ revoke all on table public.incident, public.audit from anon, authenticated;
 comment on table public.incident is
     'Sự cố HITL: bằng chứng cảm biến, quyết định duyệt và kết quả thực thi.';
 comment on table public.audit is
-    'Audit trail cho sự cố HITL (incident), kèm nguyên nhân và lệnh tự chạy; chỉ backend dùng service role được ghi.';
+    'Lệnh tự chạy của sự cố HITL (incident), mỗi lần chạy một dòng kèm nguyên nhân; chỉ backend dùng service role được ghi.';
 
 commit;

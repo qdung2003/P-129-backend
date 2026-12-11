@@ -16,13 +16,14 @@ hitl.han_duyet_luc ở cột version / severity / review_deadline của incident
 trường một cột, bằng chứng ở bảng evidence (incident_tables.py: luu_phan_tich khi ghi, doc_phan_tich khi đọc), nên
 phần còn lại của code không đổi. Bản ghi thô mang mỗi bảng con ở khóa trùng tên bảng (PostgREST nhúng bảng con
 theo khóa ngoại).
-Ghi incident cùng các bảng con qua hàm Postgres incident_create / incident_update_pending (một giao dịch);
-quyết định của BQL cũng đi qua incident_update_pending. Cột jsonb cũ incident.evidence / incident.analysis /
-audit.details đã xóa trên Supabase (incident_xoa_cot_jsonb_cu.sql).
+Ghi incident cùng các bảng con và dòng audit của lệnh tự chạy qua hàm Postgres incident_create /
+incident_update_pending (một giao dịch); quyết định của BQL cũng đi qua incident_update_pending. Cột jsonb cũ
+incident.evidence / incident.analysis / audit.details đã xóa trên Supabase (incident_xoa_cot_jsonb_cu.sql).
 
-Bảng không lưu quyet_dinh: approve/reject suy ra từ cột status (da_duyet/tu_choi). Audit không chép lại dữ
-liệu đã có trong incident: dòng dong_y / tu_choi không có lệnh (quyết định, lý do, kết quả từng lệnh đọc từ
-incident); chỉ lệnh tự chạy ghi vào cột cause / auto_actions của audit (hàm audit_create).
+Bảng không lưu quyet_dinh: approve/reject suy ra từ cột status (da_duyet/tu_choi). audit chỉ có dòng khi lệnh tự
+chạy (tao_su_co: lệnh lúc mở sự cố; tu_dong_thuc_thi: lệnh lúc nâng mức / thêm loại, kèm cause) và là nơi duy nhất
+lưu phan_tich.hanh_dong_tu_dong. Tạo / duyệt / từ chối không ghi audit: đã có trong incident (created_at, status,
+decided_at, decided_by, decision_reason, kết quả từng lệnh).
 """
 
 from __future__ import annotations
@@ -51,11 +52,12 @@ from src.services.incident_advice import (
 from src.services.incident_tables import (
     BANG_SU_CO,
     COT_INCIDENT,
-    TEN_BANG_SU_CO,
+    TEN_AUDIT,
+    TEN_BANG_GHI_KEM,
     doc_phan_tich,
+    dong_audit,
     ghep_bang_chung,
     luu_phan_tich,
-    tach_details,
 )
 
 logger = logging.getLogger("ai20k.incident_store")
@@ -65,17 +67,18 @@ TRANG_THAI_DA_DUYET = "da_duyet"
 TRANG_THAI_TU_CHOI = "tu_choi"
 # Bảng Supabase (PostgREST) của kho sự cố; SQLite local dùng cùng tên (local_incidents.py).
 BANG_INCIDENT = "incident"
-BANG_AUDIT = "audit"
-# Hàm Postgres ghi incident + bảng con (hoặc một dòng audit) trong một giao dịch (backend/src/sql/incident_bang_con.sql).
+# Hàm Postgres ghi incident + bảng con + dòng audit trong một giao dịch (backend/src/sql/incident_bang_con.sql).
 HAM_TAO = "rpc/incident_create"
 HAM_CAP_NHAT_CHO_DUYET = "rpc/incident_update_pending"
-HAM_GHI_AUDIT = "rpc/audit_create"
-# Đọc sự cố kèm mọi bảng con (PostgREST nhúng theo khóa ngoại incident_id).
-_CHON_DAY_DU = ",".join([*COT_INCIDENT, *(f"{bang.ten}(*)" for bang in BANG_SU_CO)])
+# Đọc sự cố kèm mọi bảng con và audit (PostgREST nhúng theo khóa ngoại incident_id).
+_CHON_DAY_DU = ",".join([*COT_INCIDENT, *(f"{bang.ten}(*)" for bang in BANG_SU_CO), f"{TEN_AUDIT}(*)"])
 # Đủ để biết lệnh nào vừa chạy (incident_advice.hanh_dong_da_chay).
-_CHON_LENH_DA_CHAY = "id,execution_result,execution_reason,decided_at,analysis(auto_actions,execution_actions)"
-# Cột action của audit cho lệnh tự chạy khi sự cố đang chờ được nâng mức / thêm loại
-# (CHECK của audit nhận giá trị này: backend/src/sql/incident.sql).
+_CHON_LENH_DA_CHAY = (
+    f"id,execution_result,execution_reason,decided_at,analysis(execution_actions),{TEN_AUDIT}(audit_id,auto_actions)"
+)
+# Cột action của audit (CHECK trong backend/src/sql/incident.sql): lệnh tự chạy lúc mở sự cố / lúc sự cố đang chờ
+# được nâng mức hoặc thêm loại.
+AUDIT_TAO_SU_CO = "tao_su_co"
 AUDIT_TU_DONG_THUC_THI = "tu_dong_thuc_thi"
 # Quyết định của BQL suy ra từ trạng thái; chờ duyệt → None.
 _QUYET_DINH = {TRANG_THAI_DA_DUYET: "approve", TRANG_THAI_TU_CHOI: "reject"}
@@ -200,7 +203,7 @@ async def _request(
                 502,
                 "Supabase từ chối quyền ghi. Kiểm tra SUPABASE_SERVICE_ROLE_KEY và RLS.",
             )
-        if response.status_code == 404 and path in {BANG_INCIDENT, HAM_TAO, HAM_CAP_NHAT_CHO_DUYET, HAM_GHI_AUDIT}:
+        if response.status_code == 404 and path in {BANG_INCIDENT, HAM_TAO, HAM_CAP_NHAT_CHO_DUYET}:
             raise SupabaseStoreError(
                 503,
                 "Bảng / hàm Supabase chưa tồn tại. Chạy backend/src/sql/incident.sql rồi incident_bang_con.sql.",
@@ -236,9 +239,9 @@ def _tom_tat_lai_ban_cu(analysis: dict[str, Any], can_ho: str, bang_chung: list[
 
 
 def _chia_patch(luu: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Kết quả luu_phan_tich (hoặc patch quyết định) -> (cột của incident, dòng các bảng con)."""
-    cot = {khoa: gia_tri for khoa, gia_tri in luu.items() if khoa not in TEN_BANG_SU_CO}
-    return cot, {khoa: gia_tri for khoa, gia_tri in luu.items() if khoa in TEN_BANG_SU_CO}
+    """Kết quả luu_phan_tich (hoặc patch quyết định) -> (cột của incident, dòng các bảng con và audit)."""
+    cot = {khoa: gia_tri for khoa, gia_tri in luu.items() if khoa not in TEN_BANG_GHI_KEM}
+    return cot, {khoa: gia_tri for khoa, gia_tri in luu.items() if khoa in TEN_BANG_GHI_KEM}
 
 
 def _kem_phan_tich(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -300,64 +303,25 @@ def _row_to_history(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _audit(incident_id: int, action: str, details: dict[str, Any]) -> None:
-    """details: {"nguyen_nhan", "hanh_dong_tu_dong"} -> cột cause / auto_actions của audit (hàm audit_create; tham
-    số p_detail giữ tên từ bảng detail cũ để lời gọi không đổi). Audit không
-    lưu người làm: tao_su_co / tu_dong_thuc_thi là hệ thống, dong_y / tu_choi là incident.decided_by."""
-    try:
-        await _request(
-            "POST",
-            HAM_GHI_AUDIT,
-            json={
-                "p_audit": {"incident_id": incident_id, "action": action},
-                "p_detail": tach_details(details),
-            },
-        )
-    except SupabaseStoreError as exc:
-        # Quyết định đã lưu; audit lỗi không được làm client tưởng thất bại.
-        logger.warning("Không ghi được audit cho sự cố %s: %s", incident_id, exc.detail)
-
-
 async def create_from_evidence(
     can_ho: str, bang_chung: list[dict[str, Any]], phan_tich: dict[str, Any]
 ) -> dict[str, Any]:
-    """Tạo sự cố chờ duyệt; bằng chứng và phân tích do incident_pipeline dựng sẵn. Sự cố và các bảng con ghi
-    trong một giao dịch (hàm incident_create)."""
-    cot, con = _chia_patch(luu_phan_tich(phan_tich, bang_chung))
+    """Tạo sự cố chờ duyệt; bằng chứng và phân tích do incident_pipeline dựng sẵn. Sự cố, các bảng con và dòng
+    audit tao_su_co của lệnh tự chạy lúc mở (không có lệnh thì không có dòng) ghi trong một giao dịch (hàm
+    incident_create)."""
+    luu = luu_phan_tich(phan_tich, bang_chung)
+    if lenh := phan_tich.get("hanh_dong_tu_dong"):
+        luu[TEN_AUDIT] = [dong_audit(AUDIT_TAO_SU_CO, lenh)]
+    cot, con = _chia_patch(luu)
     row = {"apartment_id": can_ho, "status": TRANG_THAI_CHO_DUYET, **cot}
-    # Lệnh tự chạy ở mức Khẩn cấp lúc mở sự cố ghi luôn vào audit tao_su_co (không có thì không có lệnh);
-    # lệnh tự chạy về sau (nâng mức / thêm loại) ghi audit riêng qua ghi_lenh_tu_dong.
-    audit: dict[str, Any] = {}
-    if phan_tich.get("hanh_dong_tu_dong"):
-        audit["hanh_dong_tu_dong"] = phan_tich["hanh_dong_tu_dong"]
     if path := _local_path():
-        saved = await _local_call(local_incidents.create, path, {**row, **con}, audit)
+        saved = await _local_call(local_incidents.create, path, {**row, **con})
         return _row_to_incident(saved)
 
     saved = await _request("POST", HAM_TAO, json={"p_incident": row, "p_children": con})
     if not saved:
         raise SupabaseStoreError(502, "Supabase không trả bản ghi sự cố vừa tạo.")
-
-    await _audit(int(saved["id"]), "tao_su_co", audit)
     return _row_to_incident(saved)
-
-
-async def ghi_lenh_tu_dong(incident_id: int, lenh: list[dict[str, Any]], nguyen_nhan: str) -> None:
-    """Audit cho lệnh tự chạy ở mức Khẩn cấp khi sự cố đang chờ được nâng mức hoặc thêm loại.
-
-    Lệnh đã nằm trong phan_tich.hanh_dong_tu_dong (update_pending); dòng audit này giữ dấu vết bất
-    biến cho lệnh chạy không qua BQL. nguyen_nhan: "nang_muc" | "them_loai_su_co". Lỗi chỉ log.
-    """
-    if not lenh:
-        return
-    details = {"nguyen_nhan": nguyen_nhan, "hanh_dong_tu_dong": lenh}
-    if path := _local_path():
-        try:
-            await _local_call(local_incidents.ghi_audit, path, incident_id, AUDIT_TU_DONG_THUC_THI, details)
-        except SupabaseStoreError as exc:
-            logger.warning("Không ghi được audit cho sự cố %s: %s", incident_id, exc.detail)
-        return
-    await _audit(incident_id, AUDIT_TU_DONG_THUC_THI, details)
 
 
 async def get_incident(su_kien_id: int) -> dict[str, Any] | None:
@@ -407,15 +371,21 @@ async def update_pending(
     *,
     phan_tich: dict[str, Any],
     bang_chung: list[dict[str, Any]] | None = None,
+    lenh_tu_dong: list[dict[str, Any]] | None = None,
+    nguyen_nhan: str | None = None,
 ) -> dict[str, Any] | None:
     """Ghi phan_tich (và bằng chứng) cho sự cố còn chờ duyệt, nếu chưa ai sửa kể từ `phien_ban`.
     Các bảng con của phan_tich (và bằng chứng, nếu truyền) thay toàn bộ dòng cũ, cùng giao dịch (hàm
-    incident_update_pending); bang_chung None giữ bằng chứng cũ.
+    incident_update_pending); bang_chung None giữ bằng chứng cũ. lenh_tu_dong: lệnh vừa tự chạy (chưa có trong
+    sự cố), ghi thêm một dòng audit tu_dong_thuc_thi kèm nguyen_nhan ("nang_muc" | "them_loai_su_co") trong cùng
+    giao dịch; phan_tich.hanh_dong_tu_dong không được lưu (đọc lại từ audit).
 
     Trả None khi sự cố đã được quyết định hoặc đã bị nơi khác cập nhật trước — người gọi
     đọc lại rồi thử lại nếu cần.
     """
     luu = luu_phan_tich({**phan_tich, "phien_ban": phien_ban + 1}, bang_chung)
+    if lenh_tu_dong:
+        luu[TEN_AUDIT] = [dong_audit(AUDIT_TU_DONG_THUC_THI, lenh_tu_dong, nguyen_nhan)]
     if path := _local_path():
         row = await _local_call(local_incidents.update_pending, path, su_kien_id, phien_ban, luu)
         return _row_to_incident(row) if row else None
@@ -615,14 +585,15 @@ async def decide(
     if decision not in ("approve", "reject"):
         raise SupabaseStoreError(422, "Quyết định phải là 'approve' hoặc 'reject'.")
 
-    action = "dong_y" if decision == "approve" else "tu_choi"
     if path := _local_path():
 
         def build_patch(row: dict | None, recent_rows: list[dict]) -> dict:
             current = _require_pending(row)
             return _decision_patch(current, decision, actor, reason, hanh_dong, recent_rows)
 
-        saved = await _local_call(local_incidents.decide, path, su_kien_id, action, build_patch, _SO_SU_CO_GAN_DAY)
+        saved = await _local_call(
+            local_incidents.decide, path, su_kien_id, decision == "approve", build_patch, _SO_SU_CO_GAN_DAY
+        )
         return _row_to_decision(saved)
 
     # Đọc → dựng patch → ghi có kiểm tra phiên bản: đề xuất đổi giữa lúc đọc và lúc ghi thì đọc lại.
@@ -651,7 +622,6 @@ async def decide(
             },
         )
         if updated:
-            await _audit(su_kien_id, action, {})
             return _row_to_decision(updated)
     # Cả 3 lần ghi đều không khớp phiên bản → chưa ghi gì.
     raise SupabaseStoreError(409, SU_CO_DANG_CAP_NHAT)
@@ -673,9 +643,9 @@ def _decision_patch(
     hanh_dong: list[str] | None,
     recent_rows: list[dict[str, Any]],
 ) -> dict:
-    """Các cột (và bảng con, khi duyệt) ghi vào incident khi BQL quyết định. Audit của quyết định không có
-    lệnh: mọi thứ ở đây (người, lúc, lý do, kết quả từng lệnh) nằm trong incident và không đổi sau khi quyết
-    định. recent_rows: bản ghi thô các sự cố mới nhất của căn."""
+    """Các cột (và bảng con, khi duyệt) ghi vào incident khi BQL quyết định. Quyết định không ghi audit: mọi thứ ở
+    đây (người, lúc, lý do, kết quả từng lệnh) nằm trong incident và không đổi sau khi quyết định. recent_rows:
+    bản ghi thô các sự cố mới nhất của căn."""
     now_dt = datetime.now(UTC)
     now = now_dt.isoformat(timespec="microseconds")
     patch: dict[str, Any] = {"decided_at": now, "decided_by": actor}

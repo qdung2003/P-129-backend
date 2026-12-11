@@ -112,7 +112,6 @@ def tu_van_ban_dau(
     return {
         "tu_van": {
             "nguon": "template",
-            "muc_do": muc_do,
             "loai_su_co": loai_su_co,
             "giai_thich": adv.explanation,
             "huong_dan_cu_dan": adv.guide,
@@ -173,7 +172,6 @@ def them_loai_su_co(
     return {
         "tu_van": {
             "nguon": "template",
-            "muc_do": muc_do,
             "loai_su_co": loai_su_co,
             "giai_thich": adv.explanation,
             "huong_dan_cu_dan": adv.guide,
@@ -205,7 +203,7 @@ def ap_dung_tu_van_llm(
     """
     tu_van = phan_tich.get("tu_van")
     hitl = phan_tich.get("hitl") or {}
-    if not isinstance(tu_van, dict) or tu_van.get("muc_do") != muc_do or hitl.get("muc_do") != muc_do:
+    if not isinstance(tu_van, dict) or hitl.get("muc_do") != muc_do:
         return None
     if set(tu_van.get("loai_su_co") or []) != set(loai_su_co):
         return None

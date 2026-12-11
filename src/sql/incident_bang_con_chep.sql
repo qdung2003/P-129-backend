@@ -10,8 +10,10 @@
 -- cho. Su co da chep ma backend cu con sua (truoc khi deploy xong) thi ban sua do KHONG duoc chep lai.
 --
 -- Khoa -> cot: cung bang voi src/services/incident_tables.py (xem incident_bang_con.sql). Khoa khong co cot
--- (vd f3, loai_su_co o cap ngoai cua backend khac) khong chep. Danh sach lenh chep nguyen; khong phai mang thi
--- NULL (code doc NULL nhu khong co khoa).
+-- (vd f3, loai_su_co o cap ngoai cua backend khac; tu_van.muc_do = severity)
+-- khong chep. hanh_dong_tu_dong chi o audit.auto_actions (chep tu audit.details). Danh sach lenh chep nguyen; khong
+-- phai mang thi NULL (code doc NULL nhu khong co khoa). Sau file nay chay incident_bo_cot_trung.sql (xoa dong audit
+-- khong co lenh).
 
 begin;
 
@@ -44,19 +46,18 @@ where not exists (select 1 from public.evidence as e where e.incident_id = i.id)
 insert into public.analysis
        (incident_id, source, summary, base_summary, detection_reason, anomaly,
         wait_seconds, escalated_at,
-        manager_notice, advice_source, advice_severity, incident_types, explanation, resident_guidance,
-        extra_guidance, suggested_actions, auto_actions, execution_actions)
+        manager_notice, advice_source, incident_types, explanation, resident_guidance,
+        extra_guidance, suggested_actions, execution_actions)
 select i.id,
        x.a ->> 'nguon',
        x.a ->> 'nhan_dinh',
-       x.a ->> 'nhan_dinh_co_ban',
+       case when x.a ->> 'nguon' = 'llm' then x.a ->> 'nhan_dinh_co_ban' end,
        x.a ->> 'ly_do_phat_hien',
        x.a ->> 'do_la',
        (x.a -> 'hitl' ->> 'thoi_gian_cho_giay')::numeric::integer,
        (x.a -> 'hitl' ->> 'leo_thang_luc')::timestamptz,
        x.a -> 'hitl' ->> 'thong_bao_bql',
        x.a -> 'tu_van' ->> 'nguon',
-       x.a -> 'tu_van' ->> 'muc_do',
        case when jsonb_typeof(x.a -> 'tu_van' -> 'loai_su_co') = 'array'
             then array(select jsonb_array_elements_text(x.a -> 'tu_van' -> 'loai_su_co')) end,
        x.a -> 'tu_van' ->> 'giai_thich',
@@ -65,7 +66,6 @@ select i.id,
        case when jsonb_typeof(x.a -> 'tu_van' -> 'huong_dan_bo_sung') = 'array'
             then array(select jsonb_array_elements_text(x.a -> 'tu_van' -> 'huong_dan_bo_sung')) end,
        case when jsonb_typeof(x.a -> 'hanh_dong_de_xuat') = 'array' then x.a -> 'hanh_dong_de_xuat' end,
-       case when jsonb_typeof(x.a -> 'hanh_dong_tu_dong') = 'array' then x.a -> 'hanh_dong_tu_dong' end,
        case when jsonb_typeof(x.a -> 'ket_qua_hanh_dong') = 'array' then x.a -> 'ket_qua_hanh_dong' end
 from public.incident as i
 cross join lateral (

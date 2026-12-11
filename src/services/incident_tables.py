@@ -9,19 +9,21 @@ audit.details đã xóa trên Supabase (incident_xoa_cot_jsonb_cu.sql); bảng d
     evidence   mỗi mẫu bằng chứng một dòng (incident_id,  bang_chung
                position)
     analysis   mỗi sự cố một dòng (incident_id)           phan_tich, kể cả phan_tich.hitl và phan_tich.tu_van
-    audit      cột cause, auto_actions (NULL = không có)  details của audit (nguyen_nhan, hanh_dong_tu_dong)
+    audit      mỗi lần lệnh tự chạy một dòng; cột cause,  phan_tich.hanh_dong_tu_dong (ghép mọi dòng theo
+               auto_actions                               audit_id), nguyen_nhan
 
 phan_tich.phien_ban, hitl.muc_do, hitl.han_duyet_luc ở cột version, severity, review_deadline của incident;
 so_mau, gioi_han, hitl.muc_uu_tien, hitl.qua_han_duyet không lưu, tính lại khi đọc (KHOA_SUY_RA, doc_phan_tich;
-gioi_han ở incident_store._row_to_incident). Ba
-danh sách lệnh của phan_tich (hanh_dong_de_xuat, hanh_dong_tu_dong, ket_qua_hanh_dong) và details.hanh_dong_tu_dong
-là cột jsonb, lưu nguyên danh sách; NULL = không có khóa (sự cố cũ, code suy ra từ incident_advice.de_xuat_cua /
-ket_qua_hanh_dong_cua).
+gioi_han ở incident_store._row_to_incident). nhan_dinh_co_ban chỉ lưu khi nguon = llm: nguồn khác thì nó trùng
+nhan_dinh, đọc lại bằng nhan_dinh. hanh_dong_tu_dong không ở analysis: người gọi ghi lệnh mới thành một dòng audit
+(dong_audit, khóa TEN_AUDIT, cùng giao dịch với incident), đọc lại bằng cách ghép auto_actions của các dòng audit.
+Hai danh sách lệnh còn lại của phan_tich (hanh_dong_de_xuat, ket_qua_hanh_dong) là cột jsonb, lưu nguyên danh sách;
+NULL = không có khóa (sự cố cũ, code suy ra từ incident_advice.de_xuat_cua / ket_qua_hanh_dong_cua).
 
 Bản ghi thô (row) mang mỗi bảng con của incident ở khóa trùng tên bảng, như PostgREST trả khi
-select=...,evidence(*),analysis(*): analysis là một dòng (dict) hoặc None, evidence là danh sách dòng. Khi ghi,
-mỗi bảng là danh sách dòng chưa có khóa ngoại (analysis: một dòng). Khóa không có cột (vd do backend khác ghi)
-không được lưu; có log cảnh báo.
+select=...,evidence(*),analysis(*),audit(*): analysis là một dòng (dict) hoặc None, evidence và audit là danh
+sách dòng. Khi ghi, mỗi bảng là danh sách dòng chưa có khóa ngoại (analysis: một dòng; audit: dòng thêm mới).
+Khóa không có cột (vd do backend khác ghi) không được lưu; có log cảnh báo.
 """
 
 from __future__ import annotations
@@ -91,27 +93,29 @@ PHAN_TICH = BangCon(
         "escalated_at": ("hitl.leo_thang_luc", THOI_DIEM),
         "manager_notice": ("hitl.thong_bao_bql", CHU),
         "advice_source": ("tu_van.nguon", CHU),
-        "advice_severity": ("tu_van.muc_do", CHU),
         "incident_types": ("tu_van.loai_su_co", DANH_SACH_CHU),
         "explanation": ("tu_van.giai_thich", CHU),
         "resident_guidance": ("tu_van.huong_dan_cu_dan", DANH_SACH_CHU),
         "extra_guidance": ("tu_van.huong_dan_bo_sung", DANH_SACH_CHU),
         "suggested_actions": ("hanh_dong_de_xuat", DANH_SACH_JSON),
-        "auto_actions": ("hanh_dong_tu_dong", DANH_SACH_JSON),
         "execution_actions": ("ket_qua_hanh_dong", DANH_SACH_JSON),
     },
 )
-# details của audit: KHÔNG phải bảng con, là 2 cột của audit (bảng detail cũ đã gộp vào); dùng BangCon để dùng lại
-# _dong / doc_mot_dong.
+# 2 cột details của audit (bảng detail cũ đã gộp vào); dùng BangCon để dùng lại _dong / doc_mot_dong.
 CHI_TIET = BangCon(
     "audit",
     {"cause": ("nguyen_nhan", CHU), "auto_actions": ("hanh_dong_tu_dong", DANH_SACH_JSON)},
     khoa_ngoai="audit_id",
 )
 
-# Bảng con của incident.
+# Bảng con của incident thay toàn bộ dòng mỗi lần ghi.
 BANG_SU_CO = (BANG_CHUNG, PHAN_TICH)
 TEN_BANG_SU_CO = frozenset(bang.ten for bang in BANG_SU_CO)
+# audit: dòng của lệnh tự chạy, chỉ thêm (không thay) cùng giao dịch với incident; bản ghi thô mang các dòng
+# audit của sự cố ở khóa này.
+TEN_AUDIT = "audit"
+# Khóa bảng (không phải cột của incident) trong kết quả luu_phan_tich / patch ghi incident.
+TEN_BANG_GHI_KEM = TEN_BANG_SU_CO | {TEN_AUDIT}
 
 # Cột của incident mà code đọc.
 COT_INCIDENT = (
@@ -136,6 +140,10 @@ _COT_HITL = {"muc_do": "severity", "han_duyet_luc": "review_deadline"}
 # evidence_analysis.GIOI_HAN, incident_store._row_to_incident gán khi có bằng chứng.
 KHOA_SUY_RA = ("so_mau", "gioi_han")
 KHOA_HITL_SUY_RA = ("muc_uu_tien", "qua_han_duyet")
+# Lệnh tự chạy: lưu ở audit (dong_audit), không ở analysis.
+KHOA_O_AUDIT = "hanh_dong_tu_dong"
+# Bản local của nhận định; chỉ lưu khi nguon = llm (nguồn khác thì bằng nhan_dinh).
+KHOA_NHAN_DINH_CO_BAN = "nhan_dinh_co_ban"
 
 
 # ============================================================
@@ -213,8 +221,12 @@ def luu_phan_tich(phan_tich: dict[str, Any], bang_chung: list[dict[str, Any]] | 
     """phan_tich đầy đủ (và bằng chứng) -> cột của incident (phien_ban -> version, hitl.muc_do -> severity,
     hitl.han_duyet_luc -> review_deadline; trường không có thì không ghi cột đó) + {"analysis": [một dòng]}
     (+ {"evidence": dòng} khi có bang_chung; None = không đụng bằng chứng). Khóa tính lại khi đọc (KHOA_SUY_RA,
-    KHOA_HITL_SUY_RA) bỏ qua, không báo khóa không có cột."""
-    con_lai = {khoa: gia_tri for khoa, gia_tri in phan_tich.items() if khoa not in KHOA_SUY_RA}
+    KHOA_HITL_SUY_RA), hanh_dong_tu_dong (người gọi ghi lệnh mới bằng dong_audit) và nhan_dinh_co_ban khi nguon
+    không phải llm bỏ qua, không báo khóa không có cột."""
+    bo = {*KHOA_SUY_RA, KHOA_O_AUDIT}
+    if phan_tich.get("nguon") != "llm":
+        bo.add(KHOA_NHAN_DINH_CO_BAN)
+    con_lai = {khoa: gia_tri for khoa, gia_tri in phan_tich.items() if khoa not in bo}
     cot: dict[str, Any] = {}
     if "phien_ban" in con_lai:
         cot["version"] = int(con_lai.pop("phien_ban"))
@@ -231,6 +243,12 @@ def luu_phan_tich(phan_tich: dict[str, Any], bang_chung: list[dict[str, Any]] | 
         con[BANG_CHUNG.ten] = _danh_sach(BANG_CHUNG, bang_chung, khoa_la, "bang_chung[].")
     _bao_khoa_la(khoa_la)
     return {**cot, **con}
+
+
+def dong_audit(action: str, lenh: list[dict[str, Any]], nguyen_nhan: str | None = None) -> dict[str, Any]:
+    """Một dòng audit cho lệnh tự chạy (chưa có incident_id): tao_su_co = lệnh lúc mở sự cố, tu_dong_thuc_thi =
+    lệnh lúc sự cố đang chờ được nâng mức / thêm loại (nguyen_nhan nang_muc | them_loai_su_co)."""
+    return {"action": action, **_dong(CHI_TIET, {"nguyen_nhan": nguyen_nhan, "hanh_dong_tu_dong": lenh})}
 
 
 def tach_details(details: dict[str, Any]) -> dict[str, Any] | None:
@@ -303,14 +321,27 @@ def ghep_bang_chung(row: dict[str, Any]) -> list[dict[str, Any]]:
     return doc_danh_sach(BANG_CHUNG, row.get(BANG_CHUNG.ten))
 
 
+def doc_lenh_tu_dong(dong_audit: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Các dòng audit của một sự cố (thứ tự bất kỳ) -> hanh_dong_tu_dong: ghép auto_actions theo audit_id."""
+    lenh: list[dict[str, Any]] = []
+    for dong in sorted(dong_audit or [], key=lambda d: d["audit_id"]):
+        lenh.extend(_doc(dong.get("auto_actions"), DANH_SACH_JSON) or [])
+    return lenh
+
+
 def doc_phan_tich(row: dict[str, Any]) -> dict[str, Any]:
-    """phan_tich đầy đủ của bản ghi thô: dòng analysis cùng cột version, severity, review_deadline, và các khóa
-    tính lại (so_mau khi bản ghi có evidence; hitl.muc_uu_tien / hitl.qua_han_duyet khi có severity /
-    review_deadline).
+    """phan_tich đầy đủ của bản ghi thô: dòng analysis cùng cột version, severity, review_deadline, lệnh tự chạy
+    ghép từ audit (khi bản ghi có audit và có lệnh), và các khóa tính lại (so_mau khi bản ghi có evidence;
+    hitl.muc_uu_tien / hitl.qua_han_duyet khi có severity / review_deadline; nhan_dinh_co_ban = nhan_dinh khi
+    nguon không phải llm).
 
     Không có dòng analysis (hoặc bản ghi không chọn bảng analysis) thì chỉ có các cột của incident.
     """
     phan_tich = doc_mot_dong(PHAN_TICH, row.get(PHAN_TICH.ten))
+    if KHOA_NHAN_DINH_CO_BAN not in phan_tich and phan_tich.get("nguon") != "llm" and phan_tich.get("nhan_dinh"):
+        phan_tich[KHOA_NHAN_DINH_CO_BAN] = phan_tich["nhan_dinh"]
+    if lenh := doc_lenh_tu_dong(row.get(TEN_AUDIT)):
+        phan_tich[KHOA_O_AUDIT] = lenh
     if "version" in row:
         phan_tich["phien_ban"] = row["version"]
     if BANG_CHUNG.ten in row:

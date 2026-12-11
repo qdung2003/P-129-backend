@@ -153,10 +153,12 @@ def tao_phan_tich(
 
 
 async def _cap_nhat_co_thu_lai(
-    su_kien_id: int, bien_doi: Callable[[dict[str, Any]], ThayDoi]
+    su_kien_id: int, bien_doi: Callable[[dict[str, Any]], ThayDoi], nguyen_nhan: str | None = None
 ) -> tuple[str, dict[str, Any] | None]:
     """Đọc → biến đổi → ghi có kiểm tra phiên bản; ghi hụt vì bị sửa đồng thời thì thử lại.
 
+    Lệnh tự chạy có trong phan_tich mới mà sự cố chưa có ghi thành một dòng audit kèm `nguyen_nhan`
+    ("nang_muc" | "them_loai_su_co"), cùng giao dịch với cập nhật (incident_store.update_pending).
     Trả ("da_cap_nhat" | "khong_doi" | "khong_con_cho" | "xung_dot", sự cố).
     """
     for _ in range(_SO_LAN_THU_CAP_NHAT):
@@ -167,11 +169,14 @@ async def _cap_nhat_co_thu_lai(
         if thay_doi is None:
             return "khong_doi", su_co
         phan_tich, bang_chung = thay_doi
+        da_co = su_co["hanh_dong_tu_dong"]
         saved = await incident_store.update_pending(
             su_kien_id,
             int(su_co["phan_tich"].get("phien_ban") or 0),
             phan_tich=phan_tich,
             bang_chung=bang_chung,
+            lenh_tu_dong=[item for item in phan_tich.get("hanh_dong_tu_dong") or [] if item not in da_co],
+            nguyen_nhan=nguyen_nhan,
         )
         if saved is not None:
             return "da_cap_nhat", saved
@@ -421,7 +426,7 @@ async def _gop_vao_su_co(
             return _nang_muc_phat_hien(current, ket_qua, kq3, gan_day, now)
         return _them_loai_phat_hien(current, ket_qua, kq3, gan_day, now)
 
-    trang_thai, su_co = await _cap_nhat_co_thu_lai(su_kien_id, bien_doi)
+    trang_thai, su_co = await _cap_nhat_co_thu_lai(su_kien_id, bien_doi, "nang_muc" if nang_muc else "them_loai_su_co")
     if trang_thai == "khong_con_cho":
         return None
     loai_da_ghi: list[str] = []
@@ -431,9 +436,6 @@ async def _gop_vao_su_co(
         dot.loai_su_co = frozenset(loai_da_ghi)
     if trang_thai == "da_cap_nhat":
         _log_lenh_tu_dong(su_co, now)
-        await incident_store.ghi_lenh_tu_dong(
-            su_kien_id, _lenh_tu_dong_luc(su_co, now), "nang_muc" if nang_muc else "them_loai_su_co"
-        )
         _len_lich_phan_tich(su_kien_id)
         _len_lich_tu_van(su_kien_id, kq3, dot.muc_do, incident_advice.da_tu_dong(su_co["phan_tich"]), loai_da_ghi)
     return {
