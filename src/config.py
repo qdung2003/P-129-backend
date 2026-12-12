@@ -42,10 +42,13 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     cors_origins: str = (
         "http://localhost:3000,http://localhost:5173,http://127.0.0.1:5173,"
-        "https://p129-frontend.vercel.app"
+        "https://p129-frontend.vercel.app,"
+        "https://c5-app-t129.vercel.app"
     )
-    # Preview Vercel: p129-frontend-<hash>.vercel.app
-    cors_origin_regex: str = r"^https://p129-frontend(-[a-z0-9-]+)?\.vercel\.app$"
+    # Preview Vercel: p129-frontend-<hash>.vercel.app / c5-app-t129-<hash>.vercel.app
+    cors_origin_regex: str = (
+        r"^https://(p129-frontend|c5-app-t129)(-[a-z0-9-]+)?\.vercel\.app$"
+    )
 
     # LLM — cascade router: mỗi task type một model
     # (bài học cost-management: không đốt model mạnh cho việc classify).

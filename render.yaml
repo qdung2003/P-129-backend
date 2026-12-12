@@ -36,7 +36,7 @@ services:
       - key: DEMO_ENABLED
         value: "false"
       # Bắt buộc: domain frontend trên Vercel, nhiều origin cách nhau bởi dấu phẩy.
-      # Vd: https://p129-sentineliot.vercel.app
+      # Vd: https://c5-app-t129.vercel.app,https://p129-frontend.vercel.app
       - key: CORS_ORIGINS
         sync: false
       # Tuỳ chọn: regex cho preview deployment của Vercel.
