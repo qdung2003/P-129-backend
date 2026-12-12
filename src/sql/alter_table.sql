@@ -104,6 +104,9 @@ FOREIGN KEY    (incident_id) REFERENCES incident (id) ON DELETE CASCADE ,
 ADD CONSTRAINT ck_analysis_wait_seconds
 CHECK          (wait_seconds > 0)                                       ;
 
+-- Cau local khong luu; nhan_dinh_co_ban dung lai tu evidence luc doc.
+ALTER TABLE analysis DROP COLUMN IF EXISTS base_summary;
+
 ALTER TABLE    command
 ADD CONSTRAINT pk_command
 PRIMARY KEY    (incident_id, position)                                  ,

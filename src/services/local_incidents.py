@@ -316,11 +316,20 @@ def _bo_cot_trung(db: sqlite3.Connection) -> None:
             for r in db.execute("select incident_id, auto_actions from analysis where auto_actions is not null")
         }
         _bu_audit_lenh_tu_dong(db, lenh)
-        db.execute(
-            "update analysis set base_summary = null"
-            " where coalesce(source, 'local') <> 'llm' and base_summary is summary"
-        )
+        if "base_summary" in _cot(db, "analysis"):
+            db.execute(
+                "update analysis set base_summary = null"
+                " where coalesce(source, 'local') <> 'llm' and base_summary is summary"
+            )
     _xoa_cot(db, _COT_TRUNG_CU)
+
+
+# Cột bỏ: câu local không lưu; nhan_dinh_co_ban dựng từ evidence lúc đọc.
+_COT_BO_SAU = {"analysis": ("base_summary",)}
+
+
+def _bo_base_summary(db: sqlite3.Connection) -> None:
+    _xoa_cot(db, _COT_BO_SAU)
 
 
 # Cột jsonb danh sách lệnh đã tách (như Supabase ngày 2026-12-11): analysis.suggested_actions / execution_actions ->
@@ -432,6 +441,7 @@ def _connect(path: str) -> Iterator[sqlite3.Connection]:
         _bo_cot_trung(db)
         _tach_lenh_analysis(db)
         _tach_danh_sach_analysis(db)
+        _bo_base_summary(db)
         _chep_bang_cu(db)
         db.commit()  # chép bảng cũ (nếu có) xong trước "begin immediate" của các hàm ghi
         yield db

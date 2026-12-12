@@ -22,8 +22,8 @@ detection_reason. Supabase đã chuyển cả hai ngày 2026-12-11.
 
 phan_tich.phien_ban, hitl.muc_do, hitl.han_duyet_luc ở cột version, severity, review_deadline của incident;
 so_mau, gioi_han, hitl.muc_uu_tien, hitl.qua_han_duyet không lưu, tính lại khi đọc (KHOA_SUY_RA, doc_phan_tich;
-gioi_han ở incident_store._row_to_incident). nhan_dinh_co_ban chỉ lưu khi nguon = llm: nguồn khác thì nó trùng
-nhan_dinh, đọc lại bằng nhan_dinh. hanh_dong_tu_dong không ở analysis: người gọi ghi lệnh mới thành dòng audit
+gioi_han ở incident_store._row_to_incident). summary chỉ lưu nhận định LLM; câu local và nhan_dinh_co_ban không lưu,
+đọc dựng từ evidence. hanh_dong_tu_dong không ở analysis: người gọi ghi lệnh mới thành dòng audit
 (dong_audit, khóa TEN_AUDIT, cùng giao dịch với incident), đọc lại từ các dòng audit theo audit_id.
 Không có dòng command = cả hai danh sách rỗng (sự cố cũ không có danh sách đã được ghi sẵn lúc chuyển đổi). Có tu_van
 (cột tu_van của analysis khác NULL) thì 3 danh sách của tu_van luôn có khi đọc, không có dòng = rỗng.
@@ -92,7 +92,6 @@ PHAN_TICH = BangCon(
     {
         "source": ("nguon", CHU),
         "summary": ("nhan_dinh", CHU),
-        "base_summary": ("nhan_dinh_co_ban", CHU),
         "anomaly": ("do_la", CHU),
         "wait_seconds": ("hitl.thoi_gian_cho_giay", SO_NGUYEN),
         "escalated_at": ("hitl.leo_thang_luc", THOI_DIEM),
@@ -185,7 +184,8 @@ KHOA_DE_XUAT = "hanh_dong_de_xuat"
 KHOA_KET_QUA = "ket_qua_hanh_dong"
 _KHOA_MUC_DE_XUAT = frozenset({"ten_hanh_dong", "ly_do"})
 _KHOA_MUC_KET_QUA = frozenset({"ten_hanh_dong", "ket_qua", "ly_do", "luc"})
-# Bản local của nhận định; chỉ lưu khi nguon = llm (nguồn khác thì bằng nhan_dinh).
+# Bản local của nhận định: không lưu (dựng từ evidence lúc đọc).
+KHOA_NHAN_DINH = "nhan_dinh"
 KHOA_NHAN_DINH_CO_BAN = "nhan_dinh_co_ban"
 # Danh sách của tu_van và lý do phát hiện: lưu ở incident_type / guidance / detection_reason, không ở analysis.
 KHOA_LOAI = "loai_su_co"
@@ -356,10 +356,10 @@ def luu_phan_tich(phan_tich: dict[str, Any], bang_chung: list[dict[str, Any]] | 
     "command": dòng của hanh_dong_de_xuat / ket_qua_hanh_dong, "incident_type" / "guidance": dòng của các danh sách
     của tu_van, "detection_reason": dòng của ly_do_phat_hien} (+ {"evidence": dòng} khi có bang_chung; None = không
     đụng bằng chứng). Khóa tính lại khi đọc (KHOA_SUY_RA, KHOA_HITL_SUY_RA), hanh_dong_tu_dong (người gọi ghi lệnh
-    mới bằng dong_audit) và nhan_dinh_co_ban khi nguon không phải llm bỏ qua, không báo khóa không có cột."""
-    bo = {*KHOA_SUY_RA, KHOA_O_AUDIT, KHOA_DE_XUAT, KHOA_KET_QUA, KHOA_LY_DO}
-    if phan_tich.get("nguon") != "llm":
-        bo.add(KHOA_NHAN_DINH_CO_BAN)
+    mới bằng dong_audit), nhan_dinh_co_ban, và nhan_dinh khi nguon không phải llm bỏ qua, không báo khóa không có cột."""
+    bo = {*KHOA_SUY_RA, KHOA_O_AUDIT, KHOA_DE_XUAT, KHOA_KET_QUA, KHOA_LY_DO, KHOA_NHAN_DINH_CO_BAN}
+    if phan_tich.get("nguon") != "llm" or not str(phan_tich.get(KHOA_NHAN_DINH) or "").strip():
+        bo.add(KHOA_NHAN_DINH)
     con_lai = {khoa: gia_tri for khoa, gia_tri in phan_tich.items() if khoa not in bo}
     cot: dict[str, Any] = {}
     if "phien_ban" in con_lai:
@@ -529,13 +529,11 @@ def doc_phan_tich(row: dict[str, Any]) -> dict[str, Any]:
     kết quả từ command (khi bản ghi có command; ket_qua_hanh_dong chỉ khi có kết quả), danh sách của tu_van từ
     incident_type / guidance (khi bản ghi có các bảng đó và có tu_van hoặc có dòng), ly_do_phat_hien từ
     detection_reason (khi có dòng), lệnh tự chạy từ audit (khi bản ghi có audit và có lệnh), và các khóa tính lại (so_mau khi bản ghi có evidence; hitl.muc_uu_tien /
-    hitl.qua_han_duyet khi có severity / review_deadline; nhan_dinh_co_ban = nhan_dinh khi nguon không phải llm).
+    hitl.qua_han_duyet khi có severity / review_deadline). nhan_dinh_co_ban / câu local gán ở incident_store._row_to_incident.
 
     Không có dòng analysis (hoặc bản ghi không chọn bảng analysis) thì chỉ có các cột của incident và lệnh.
     """
     phan_tich = doc_mot_dong(PHAN_TICH, row.get(PHAN_TICH.ten))
-    if KHOA_NHAN_DINH_CO_BAN not in phan_tich and phan_tich.get("nguon") != "llm" and phan_tich.get("nhan_dinh"):
-        phan_tich[KHOA_NHAN_DINH_CO_BAN] = phan_tich["nhan_dinh"]
     if LENH.ten in row:
         de_xuat, ket_qua = doc_lenh(row[LENH.ten])
         phan_tich[KHOA_DE_XUAT] = de_xuat

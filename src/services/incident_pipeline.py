@@ -142,8 +142,6 @@ def tao_phan_tich(
     co_ban = phan_tich_bang_chung({"can_ho": can_ho, "bang_chung": bang_chung})["phan_tich"]
     return {
         **co_ban,
-        # Bản local luôn giữ lại: cư dân chỉ được xem bản này, kể cả khi đã có bản LLM.
-        "nhan_dinh_co_ban": co_ban["nhan_dinh"],
         "ly_do_phat_hien": ly_do_phat_hien,
         "do_la": do_la,
         "phien_ban": 1,

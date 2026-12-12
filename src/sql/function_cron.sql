@@ -201,9 +201,9 @@ BEGIN
     IF p_children ? 'analysis' THEN
         DELETE FROM public.analysis WHERE incident_id = p_id;
         INSERT INTO public.analysis
-               (incident_id, source, summary, base_summary, anomaly, wait_seconds, escalated_at,
+               (incident_id, source, summary, anomaly, wait_seconds, escalated_at,
                 manager_notice, advice_source, explanation)
-        SELECT p_id, r.source, r.summary, r.base_summary, r.anomaly, r.wait_seconds, r.escalated_at,
+        SELECT p_id, r.source, r.summary, r.anomaly, r.wait_seconds, r.escalated_at,
                r.manager_notice, r.advice_source, r.explanation
         FROM   jsonb_populate_recordset(NULL::public.analysis, p_children -> 'analysis') AS r;
     END IF;

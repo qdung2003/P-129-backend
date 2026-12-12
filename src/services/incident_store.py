@@ -219,22 +219,36 @@ async def _request(
 
 # Nhận định local kiểu cũ (trước 60db591): liệt kê từng số đo "Tại <ISO>: nhiệt ... °C, khói ...".
 _NHAN_DINH_LIET_KE = re.compile(r"^Tại \S+: nhiệt ")
+_NHAN_DINH_SO_DO = re.compile(r"^\d+ số đo:")
 
 
-def _tom_tat_lai_ban_cu(analysis: dict[str, Any], can_ho: str, bang_chung: list[dict[str, Any]]) -> None:
-    """Sự cố lưu nhận định kiểu liệt kê thì dựng lại bản tóm tắt đầu → cuối từ bằng chứng đã lưu.
+def _cau_local(can_ho: str, bang_chung: list[dict[str, Any]]) -> str:
+    return phan_tich_bang_chung({"can_ho": can_ho, "bang_chung": bang_chung})["phan_tich"]["nhan_dinh"]
 
-    Chỉ thay văn bản local (nhan_dinh khi nguồn không phải LLM, nhan_dinh_co_ban); không ghi lại DB.
-    """
-    cu_chinh = analysis.get("nguon") != "llm" and _NHAN_DINH_LIET_KE.match(str(analysis.get("nhan_dinh") or ""))
-    cu_co_ban = _NHAN_DINH_LIET_KE.match(str(analysis.get("nhan_dinh_co_ban") or ""))
-    if not (cu_chinh or cu_co_ban):
-        return
-    moi = phan_tich_bang_chung({"can_ho": can_ho, "bang_chung": bang_chung})["phan_tich"]
-    if cu_co_ban:
-        analysis["nhan_dinh_co_ban"] = moi["nhan_dinh"]
-    if cu_chinh:
-        analysis["nhan_dinh"] = moi["nhan_dinh"]
+
+def _la_nhan_dinh_llm(text: Any, cau_local: str) -> bool:
+    """True nếu text là nhận định LLM, không phải câu local (kể cả bản cũ còn trong cột summary)."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    text = text.strip()
+    if text == cau_local or text == "Sự cố chưa có số đo bằng chứng.":
+        return False
+    if _NHAN_DINH_LIET_KE.match(text) or _NHAN_DINH_SO_DO.match(text):
+        return False
+    return True
+
+
+def _gan_nhan_dinh(analysis: dict[str, Any], can_ho: str, bang_chung: list[dict[str, Any]]) -> None:
+    """nhan_dinh_co_ban luôn là câu dựng từ evidence; nhan_dinh = summary LLM nếu khác câu local, không thì câu dựng."""
+    cau = _cau_local(can_ho, bang_chung)
+    analysis["nhan_dinh_co_ban"] = cau
+    stored = analysis.get("nhan_dinh")
+    if analysis.get("nguon") == "llm" and _la_nhan_dinh_llm(stored, cau):
+        analysis["nhan_dinh"] = stored
+    else:
+        analysis["nhan_dinh"] = cau
+        if analysis.get("nguon") == "llm":
+            analysis["nguon"] = "local"
 
 
 def _chia_patch(luu: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -251,7 +265,7 @@ def _kem_phan_tich(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _row_to_incident(row: dict[str, Any]) -> dict[str, Any]:
     analysis = doc_phan_tich(row)
     bang_chung = ghep_bang_chung(row)
-    _tom_tat_lai_ban_cu(analysis, row["apartment_id"], bang_chung)
+    _gan_nhan_dinh(analysis, row["apartment_id"], bang_chung)
     if bang_chung:  # gioi_han không lưu (incident_tables.KHOA_SUY_RA), như phan_tich_bang_chung
         analysis["gioi_han"] = GIOI_HAN
     analysis.setdefault("nguon", "local")

@@ -63,15 +63,6 @@ CREATE TABLE incident_second (
     received_at     TIMESTAMPTZ                      -- Postgres dien now() luc nhan lo
 );
 
------------------
-
-CREATE TABLE solved_incident (
-    incident_id  BIGINT      PRIMARY KEY,
-    action_taken TEXT                   ,
-    solved_at    TIMESTAMPTZ
-);
-
-
 -- ===== Su co HITL =====
 -- Backend ghi bang SUPABASE_SERVICE_ROLE_KEY (service role bo qua RLS). Chi ten COT la tieng Anh: gia tri
 -- (cho_phe_duyet, dong_y...) van tieng Viet; API cua backend giu ten tieng Viet (incident_store._row_to_*). Thay cho
@@ -148,13 +139,13 @@ CREATE TABLE evidence (
 
 -- Cot NULL = khong co khoa do trong phan_tich. so_mau, gioi_han, hitl.muc_uu_tien, hitl.qua_han_duyet khong luu:
 -- backend tinh khi doc (so mau evidence; cau co dinh khi co bang chung; khan_cap khi severity khan_cap hoac co
--- escalated_at; review_deadline NULL). Khong co cot cho tu_van.muc_do (= incident.severity), 3 danh sach lenh
+-- escalated_at; review_deadline NULL). summary chi luu nhan dinh LLM; cau local dung tu evidence luc doc.
+-- Khong co cot nhan_dinh_co_ban / tu_van.muc_do (= incident.severity), 3 danh sach lenh
 -- (command, audit), danh sach cua tu_van va ly do phat hien (incident_type, guidance, detection_reason).
 CREATE TABLE analysis (
     incident_id    BIGINT      NOT NULL,
     source         TEXT                , -- nguon: local | llm | local_du_phong
-    summary        TEXT                , -- nhan_dinh
-    base_summary   TEXT                , -- nhan_dinh_co_ban: ban local, chi luu khi source = llm
+    summary        TEXT                , -- nhan_dinh LLM; NULL = dung cau local tu evidence
     anomaly        TEXT                , -- do_la: cau do la so voi chinh vi tri, chi BQL thay
     wait_seconds   INTEGER             , -- hitl.thoi_gian_cho_giay
     escalated_at   TIMESTAMPTZ         , -- hitl.leo_thang_luc

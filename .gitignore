@@ -68,9 +68,14 @@ eval/results/judge_input.jsonl
 .claude/skills/
 skills-lock.json
 
-# Cache công cụ (hiện chỉ được bỏ qua nhờ .gitignore nội bộ của pytest/ruff)
+# Cache công cụ
 .pytest_cache/
 .ruff_cache/
+.tmp-pytest/
+.mypy_cache/
+.tox/
+.hypothesis/
+.coverage.*
 
 # Dữ liệu chạy local
 .local/

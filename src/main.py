@@ -6,7 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from src.agents.tools import mang_nhan
 from src.api.auth import router as auth_router
+from src.api.chatbot_routes import router as chatbot_router
 from src.api.routes import router
+from src.chatbot import repository as chatbot_repository
 from src.config import get_settings, tat_langsmith_neu_thieu_key
 from src.services import incident_pipeline, incident_store, sensor_data_second
 from src.services.runtime_version import dau_van_tay_code
@@ -112,6 +114,7 @@ async def lifespan(app: FastAPI):
         stop_luu_so_do.set()
         await _cho_worker_dung(luu_so_do_task)
         await incident_store.aclose_http_client()
+        chatbot_repository.dong_ket_noi()
 
 
 async def _cho_worker_dung(task: asyncio.Task) -> None:
@@ -142,7 +145,7 @@ app.add_middleware(
 
 app.include_router(router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")
-
+app.include_router(chatbot_router, prefix="/api/v1")
 
 @app.get("/health")
 async def health():
