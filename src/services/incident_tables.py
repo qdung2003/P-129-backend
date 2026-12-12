@@ -420,7 +420,10 @@ def iso_utc(gia_tri: Any, *, micro_giay: bool = True) -> Any:
     ra có thể khác chuỗi đã ghi dù cùng thời điểm. Chuỗi không có múi giờ (SQLite lưu nguyên chuỗi) giữ nguyên."""
     if not isinstance(gia_tri, str) or not gia_tri:
         return gia_tri
-    luc = datetime.fromisoformat(gia_tri.replace("Z", "+00:00"))
+    try:
+        luc = datetime.fromisoformat(gia_tri.replace("Z", "+00:00"))
+    except ValueError:
+        return gia_tri
     if luc.tzinfo is None:
         return gia_tri
     luc = luc.astimezone(UTC)
@@ -448,7 +451,7 @@ def doc_danh_sach(bang: BangCon, dong: list[dict[str, Any]] | None) -> list[dict
     """Dòng bảng nhiều dòng (thứ tự bất kỳ) -> danh sách theo position, mỗi phần tử đủ khóa (cột NULL -> None)."""
     return [
         {duong_dan: _doc(d.get(cot), kieu) for cot, (duong_dan, kieu) in bang.cot.items()}
-        for d in sorted(dong or [], key=lambda d: d["position"])
+        for d in sorted(dong or [], key=lambda d: d.get("position") or 0)
     ]
 
 

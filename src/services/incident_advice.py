@@ -226,7 +226,7 @@ def hanh_dong_da_chay(rows: Iterable[dict[str, Any]], since: datetime) -> set[st
         phan_tich = row.get("phan_tich") if isinstance(row.get("phan_tich"), dict) else {}
         for item in [*(phan_tich.get("hanh_dong_tu_dong") or []), *(phan_tich.get("ket_qua_hanh_dong") or [])]:
             luc = _doc_thoi_gian(item.get("luc"))
-            if item.get("ket_qua") == "da_thuc_thi" and luc is not None and luc >= since:
+            if item.get("ket_qua") in ("da_thuc_thi", "da_mo_phong") and luc is not None and luc >= since:
                 da_chay.add(item["ten_hanh_dong"])
     return da_chay
 

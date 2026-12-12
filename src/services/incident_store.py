@@ -262,28 +262,75 @@ def _kem_phan_tich(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{**row, "phan_tich": doc_phan_tich(row)} for row in rows]
 
 
+_NGUON_PHAN_TICH = {"local", "llm", "local_du_phong"}
+_NGUON_TU_VAN = {"template", "llm"}
+_MUC_SU_CO = {"cao", "khan_cap"}
+_LOAI_SU_CO = {"fire", "gas", "flood"}
+_KET_QUA_LENH = {"da_thuc_thi", "bo_qua"}
+# Sự cố cũ (trước action_policy) ghi da_mo_phong = đã chạy mô phỏng; API chỉ nhận da_thuc_thi | bo_qua.
+_BI_DANH_KET_QUA = {"da_mo_phong": "da_thuc_thi"}
+
+
+def _chuan_hoa_ket_qua(trang_thai: Any) -> str | None:
+    if trang_thai in _KET_QUA_LENH:
+        return trang_thai
+    return _BI_DANH_KET_QUA.get(trang_thai)
+
+
+def _chuan_hoa_lenh(items: Any, *, co_ket_qua: bool) -> list[dict[str, Any]]:
+    ket_qua: list[dict[str, Any]] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        ten = item.get("ten_hanh_dong")
+        if not isinstance(ten, str) or not ten.strip():
+            continue
+        dong = {"ten_hanh_dong": ten, "ly_do": item.get("ly_do")}
+        if co_ket_qua:
+            trang_thai = _chuan_hoa_ket_qua(item.get("ket_qua"))
+            if trang_thai is None:
+                continue
+            dong["ket_qua"] = trang_thai
+            dong["luc"] = item.get("luc")
+        ket_qua.append(dong)
+    return ket_qua
+
+
 def _row_to_incident(row: dict[str, Any]) -> dict[str, Any]:
     analysis = doc_phan_tich(row)
     bang_chung = ghep_bang_chung(row)
     _gan_nhan_dinh(analysis, row["apartment_id"], bang_chung)
     if bang_chung:  # gioi_han không lưu (incident_tables.KHOA_SUY_RA), như phan_tich_bang_chung
         analysis["gioi_han"] = GIOI_HAN
-    analysis.setdefault("nguon", "local")
-    analysis["so_mau"] = max(1, int(analysis.get("so_mau") or 1))
-    if not analysis.get("nhan_dinh"):
+    nguon = analysis.get("nguon")
+    analysis["nguon"] = nguon if nguon in _NGUON_PHAN_TICH else "local"
+    try:
+        analysis["so_mau"] = max(1, int(analysis.get("so_mau") or 1))
+    except (TypeError, ValueError):
+        analysis["so_mau"] = 1
+    if not isinstance(analysis.get("nhan_dinh"), str) or not analysis["nhan_dinh"].strip():
         analysis["nhan_dinh"] = "Cảnh báo từ bộ phát hiện."
     hitl = analysis.get("hitl") if isinstance(analysis.get("hitl"), dict) else {}
+    muc_do = hitl.get("muc_do") if hitl.get("muc_do") in _MUC_SU_CO else None
+    muc_uu_tien = hitl.get("muc_uu_tien") if hitl.get("muc_uu_tien") in _MUC_SU_CO else muc_do
+    tu_van = analysis.get("tu_van") if isinstance(analysis.get("tu_van"), dict) else None
+    if tu_van is not None:
+        tu_van = {
+            **tu_van,
+            "nguon": tu_van["nguon"] if tu_van.get("nguon") in _NGUON_TU_VAN else "template",
+            "loai_su_co": [loai for loai in tu_van.get("loai_su_co") or [] if loai in _LOAI_SU_CO],
+        }
     return {
         "su_kien_id": int(row["id"]),
         "can_ho": row["apartment_id"],
         "bang_chung": bang_chung,
         "phan_tich": analysis,
-        "tu_van": analysis.get("tu_van") if isinstance(analysis.get("tu_van"), dict) else None,
-        "hanh_dong_tu_dong": analysis.get("hanh_dong_tu_dong") or [],
-        "hanh_dong_de_xuat": analysis.get("hanh_dong_de_xuat") or [],
+        "tu_van": tu_van,
+        "hanh_dong_tu_dong": _chuan_hoa_lenh(analysis.get("hanh_dong_tu_dong"), co_ket_qua=True),
+        "hanh_dong_de_xuat": _chuan_hoa_lenh(analysis.get("hanh_dong_de_xuat"), co_ket_qua=False),
         "trang_thai": row["status"],
-        "muc_do": hitl.get("muc_do"),
-        "muc_uu_tien": hitl.get("muc_uu_tien"),
+        "muc_do": muc_do,
+        "muc_uu_tien": muc_uu_tien,
         "han_duyet_luc": hitl.get("han_duyet_luc"),
         "qua_han_duyet": bool(hitl.get("qua_han_duyet")),
         "thong_bao_bql": hitl.get("thong_bao_bql"),
@@ -296,9 +343,9 @@ def _row_to_decision(row: dict[str, Any]) -> dict[str, Any]:
         "can_ho": row["apartment_id"],
         "quyet_dinh": _QUYET_DINH.get(row["status"]),
         "ly_do_quyet_dinh": row.get("decision_reason"),
-        "ket_qua_thuc_thi": row.get("execution_result"),
+        "ket_qua_thuc_thi": _chuan_hoa_ket_qua(row.get("execution_result")),
         "ly_do_thuc_thi": row.get("execution_reason"),
-        "ket_qua_hanh_dong": doc_phan_tich(row).get("ket_qua_hanh_dong") or [],
+        "ket_qua_hanh_dong": _chuan_hoa_lenh(doc_phan_tich(row).get("ket_qua_hanh_dong"), co_ket_qua=True),
         "bang_chung": ghep_bang_chung(row),
     }
 
@@ -310,9 +357,9 @@ def _row_to_history(row: dict[str, Any]) -> dict[str, Any]:
         "quyet_dinh_luc": row.get("decided_at"),
         "quyet_dinh_boi": row.get("decided_by"),
         "ly_do_quyet_dinh": row.get("decision_reason"),
-        "ket_qua_thuc_thi": row.get("execution_result"),
+        "ket_qua_thuc_thi": _chuan_hoa_ket_qua(row.get("execution_result")),
         "ly_do_thuc_thi": row.get("execution_reason"),
-        "ket_qua_hanh_dong": doc_phan_tich(row).get("ket_qua_hanh_dong") or [],
+        "ket_qua_hanh_dong": _chuan_hoa_lenh(doc_phan_tich(row).get("ket_qua_hanh_dong"), co_ket_qua=True),
     }
 
 
@@ -496,7 +543,11 @@ async def list_history(
     if trang_thai:
         params["status"] = f"eq.{trang_thai}"
     if reconciliation_ids is not None:
-        missing_result = f"and(status.eq.{TRANG_THAI_DA_DUYET},execution_result.is.null)"
+        # Thiếu kết quả, chuỗi rỗng, hoặc vừa duyệt (để BQL kiểm tra thực thi trên màn đối soát).
+        missing_result = (
+            f"and(status.eq.{TRANG_THAI_DA_DUYET},"
+            "or(execution_result.is.null,execution_result.eq.))"
+        )
         ids = ",".join(map(str, reconciliation_ids))
         params["or"] = f"({missing_result},id.in.({ids}))" if ids else f"({missing_result})"
     if tu and den:

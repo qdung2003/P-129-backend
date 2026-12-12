@@ -517,7 +517,9 @@ def list_incidents(
         clauses.append(f"apartment_id in ({', '.join('?' for _ in apartment)})")
         params.extend(apartment)
     if reconciliation_ids is not None:
-        missing_result = "status = 'da_duyet' and execution_result is null"
+        missing_result = (
+            "status = 'da_duyet' and (execution_result is null or execution_result = '')"
+        )
         if reconciliation_ids:
             placeholders = ", ".join("?" for _ in reconciliation_ids)
             clauses.append(f"(({missing_result}) or id in ({placeholders}))")

@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.concurrency import run_in_threadpool
 from langgraph.types import Command
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from src.agents.graph import agent
 from src.api.auth import (
@@ -265,7 +265,7 @@ async def lich_su_su_co(
         raise _store_error(exc) from exc
     if user.role != ROLE_BQL:
         items = [incident_pipeline.ban_xem_cho_cu_dan(item) for item in items]
-    return IncidentHistoryResponse(du_lieu=[IncidentHistoryItem(**item) for item in items])
+    return IncidentHistoryResponse(du_lieu=_lich_su_hop_le(items))
 
 
 @router.get("/su_co/can_doi_soat", response_model=IncidentHistoryResponse)
@@ -281,7 +281,18 @@ async def su_co_can_doi_soat(
         items = await incident_store.list_history(reconciliation_ids=tuple(su_kien_id or ()))
     except SupabaseStoreError as exc:
         raise _store_error(exc) from exc
-    return IncidentHistoryResponse(du_lieu=[IncidentHistoryItem(**item) for item in items])
+    return IncidentHistoryResponse(du_lieu=_lich_su_hop_le(items))
+
+
+def _lich_su_hop_le(items: list[dict[str, Any]]) -> list[IncidentHistoryItem]:
+    """Bỏ bản ghi lệch schema (sự cố cũ) để một dòng hỏng không làm cả trang lịch sử/đối soát 500."""
+    hop_le: list[IncidentHistoryItem] = []
+    for item in items:
+        try:
+            hop_le.append(IncidentHistoryItem(**item))
+        except ValidationError:
+            logger.warning("Bỏ sự cố lịch sử không đọc được: %s", item.get("su_kien_id"))
+    return hop_le
 
 
 # Đặt sau /su_co/lich_su và /su_co/can_doi_soat: route khai báo trước được khớp trước.
