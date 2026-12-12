@@ -52,6 +52,7 @@ def test_app_starts_without_external_services(monkeypatch, tmp_path):
     monkeypatch.setattr(isolation_forest.joblib, "load", khong_duoc_nap)
     monkeypatch.setattr(settings, "app_env", "test")
     monkeypatch.setattr(settings, "mqtt_enabled", False)
+    monkeypatch.setattr(settings, "sensor_simulator_enabled", False)
     monkeypatch.setattr(settings, "openai_api_key", "")
     monkeypatch.setattr(settings, "incident_analysis_llm", False)
     monkeypatch.setattr(settings, "force_local_incident_db", True)

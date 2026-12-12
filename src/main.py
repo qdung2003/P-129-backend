@@ -41,13 +41,12 @@ async def lifespan(app: FastAPI):
             f"({sensor_data_second.mo_ta_loi_db(exc)})."
         )
 
-    # Khởi động MQTT Listener nếu bật
+    from src.services import sensor_simulator
     from src.services.mqtt_service import lay_mqtt_listener
 
     listener = lay_mqtt_listener()
 
-    # Số đo MQTT → luồng sự cố (tương quan, mở/gộp sự cố chờ BQL duyệt). Paho gọi từ thread riêng,
-    # nên đẩy vào hàng đợi; một worker xử lý tuần tự để số đo của mỗi vị trí giữ đúng thứ tự.
+    # Số đo mô phỏng (và MQTT nếu còn bật) → luồng sự cố. Worker xử lý tuần tự theo vị trí.
     loop = asyncio.get_running_loop()
     hang_doi_so_do: asyncio.Queue[dict] = asyncio.Queue(maxsize=2000)
 
@@ -56,7 +55,7 @@ async def lifespan(app: FastAPI):
             try:
                 hang_doi_so_do.put_nowait(row)
             except asyncio.QueueFull:
-                print("[MQTT] Hàng đợi sự cố đầy, bỏ một số đo.")
+                print("[SENSOR] Hàng đợi sự cố đầy, bỏ một số đo.")
 
         loop.call_soon_threadsafe(_them)
 
@@ -65,15 +64,25 @@ async def lifespan(app: FastAPI):
             row = await hang_doi_so_do.get()
             try:
                 await incident_pipeline.xu_ly_so_do(row)
-            except Exception as exc:  # lỗi kho/phát hiện không được làm chết worker
-                print(f"[MQTT] Không xử lý được số đo cho luồng sự cố: {exc}")
+            except Exception as exc:
+                print(f"[SENSOR] Không xử lý được số đo cho luồng sự cố: {exc}")
 
-    xu_ly_so_do_task = asyncio.create_task(_xu_ly_hang_doi(), name="mqtt-incident-queue")
+    xu_ly_so_do_task = asyncio.create_task(_xu_ly_hang_doi(), name="incident-queue")
     listener.on_sample = _dua_vao_hang_doi
+    sensor_simulator.gan_callback(_dua_vao_hang_doi)
+
+    bat_mo_phong = settings.sensor_simulator_enabled and settings.app_env != "test"
+    stop_mo_phong = asyncio.Event()
+    mo_phong_task: asyncio.Task | None = None
+    if bat_mo_phong:
+        print("[SENSOR INIT] Mô phỏng cảm biến realtime trong backend (không dùng EMQX/MQTT broker).")
+        mo_phong_task = asyncio.create_task(sensor_simulator.chay_worker(stop_mo_phong), name="sensor-simulator")
+        sensor_simulator.dat_mo_phong(chay=True, can_ho=[], muc="thap")
 
     if settings.mqtt_enabled:
         print(
-            f"[MQTT INIT] Đang khởi động kết nối MQTT Broker {settings.mqtt_broker_host}:{settings.mqtt_broker_port}..."
+            f"[MQTT INIT] MQTT_ENABLED=true — kết nối {settings.mqtt_broker_host}:{settings.mqtt_broker_port} "
+            "(không cần cho mô phỏng)."
         )
         listener.start()
 
@@ -102,6 +111,10 @@ async def lifespan(app: FastAPI):
         print("Shutting down...")
         stop_het_han.set()
         await _cho_worker_dung(het_han_task)
+        stop_mo_phong.set()
+        if mo_phong_task is not None:
+            await _cho_worker_dung(mo_phong_task)
+        sensor_simulator.gan_callback(None)
         if settings.mqtt_enabled:
             listener.stop()
         listener.on_sample = None
@@ -149,6 +162,7 @@ app.include_router(chatbot_router, prefix="/api/v1")
 
 @app.get("/health")
 async def health():
+    from src.services import sensor_simulator
     from src.services.mqtt_service import lay_mqtt_listener
 
     listener = lay_mqtt_listener()
@@ -160,4 +174,5 @@ async def health():
             "enabled": settings.mqtt_enabled,
             "connected": listener.is_connected(),
         },
+        "mo_phong": sensor_simulator.trang_thai(),
     }

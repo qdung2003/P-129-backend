@@ -364,6 +364,32 @@ class MqttPayloadRequest(BaseModel):
     chay_hoc_may: bool = False
 
 
+class MoPhongRequest(BaseModel):
+    chay: bool
+    can_ho: list[str] = Field(default_factory=lambda: ["1"])
+    muc: Literal["thap", "trung_binh", "cao", "khan_cap"] = "thap"
+
+
+@router.get("/telemetry/mo_phong")
+async def lay_mo_phong(_nguoi_xem: Annotated[str, Depends(require_user)]):
+    from src.services import sensor_simulator
+
+    return sensor_simulator.trang_thai()
+
+
+@router.post("/telemetry/mo_phong")
+async def dat_mo_phong_cam_bien(
+    request: MoPhongRequest,
+    _nguoi_gui: Annotated[str, Depends(require_bql)],
+):
+    from src.services import sensor_simulator
+
+    sai = [v for v in request.can_ho if v not in VI_TRI_HOP_LE]
+    if sai:
+        raise HTTPException(status_code=422, detail=f"Vị trí không hợp lệ: {sai}")
+    return sensor_simulator.dat_mo_phong(chay=request.chay, can_ho=request.can_ho, muc=request.muc)
+
+
 @router.post("/telemetry/mqtt")
 async def xu_ly_telemetry_mqtt(
     request: MqttPayloadRequest,

@@ -129,7 +129,11 @@ class Settings(BaseSettings):
     # Vector Store
     chroma_persist_dir: str = "./data/chroma"
 
-    # MQTT Broker & Ingestion — mặc định TẮT: không có broker thì server vẫn chạy được.
+    # Mô phỏng cảm biến realtime trong process backend (không cần MQTT/EMQX).
+    # Tắt trong test (APP_ENV=test) hoặc SENSOR_SIMULATOR_ENABLED=false.
+    sensor_simulator_enabled: bool = True
+
+    # MQTT Broker — mặc định TẮT. Không dùng EMQX Cloud; số đo demo đi qua mô phỏng backend.
     mqtt_enabled: bool = False
     mqtt_broker_host: str = "localhost"
     mqtt_broker_port: int = Field(default=1883, ge=1, le=65535)
