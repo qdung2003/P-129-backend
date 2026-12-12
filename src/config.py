@@ -40,9 +40,12 @@ class Settings(BaseSettings):
     app_port: int = Field(default=8000, ge=1, le=65535)
     app_host: str = "0.0.0.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    cors_origins: str = "http://localhost:3000,http://localhost:5173,http://127.0.0.1:5173"  # Next.js, Vite
-    # Regex tuỳ chọn cho domain preview (vd. Vercel: https://p129-.*\.vercel\.app)
-    cors_origin_regex: str = ""
+    cors_origins: str = (
+        "http://localhost:3000,http://localhost:5173,http://127.0.0.1:5173,"
+        "https://p129-frontend.vercel.app"
+    )
+    # Preview Vercel: p129-frontend-<hash>.vercel.app
+    cors_origin_regex: str = r"^https://p129-frontend(-[a-z0-9-]+)?\.vercel\.app$"
 
     # LLM — cascade router: mỗi task type một model
     # (bài học cost-management: không đốt model mạnh cho việc classify).
