@@ -543,13 +543,16 @@ async def list_history(
     if trang_thai:
         params["status"] = f"eq.{trang_thai}"
     if reconciliation_ids is not None:
-        # Thiếu kết quả, chuỗi rỗng, hoặc vừa duyệt (để BQL kiểm tra thực thi trên màn đối soát).
+        # Chờ duyệt (tồn đọng), đã duyệt thiếu kết quả thực thi, và id tab này yêu cầu xác nhận lại.
         missing_result = (
             f"and(status.eq.{TRANG_THAI_DA_DUYET},"
             "or(execution_result.is.null,execution_result.eq.))"
         )
+        pending = f"status.eq.{TRANG_THAI_CHO_DUYET}"
         ids = ",".join(map(str, reconciliation_ids))
-        params["or"] = f"({missing_result},id.in.({ids}))" if ids else f"({missing_result})"
+        params["or"] = (
+            f"({missing_result},{pending},id.in.({ids}))" if ids else f"({missing_result},{pending})"
+        )
     if tu and den:
         params["and"] = (
             f"(decided_at.gte.{tu.astimezone(UTC).isoformat()},decided_at.lte.{den.astimezone(UTC).isoformat()})"

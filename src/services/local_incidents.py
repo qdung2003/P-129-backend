@@ -520,12 +520,13 @@ def list_incidents(
         missing_result = (
             "status = 'da_duyet' and (execution_result is null or execution_result = '')"
         )
+        pending = "status = 'cho_phe_duyet'"
         if reconciliation_ids:
             placeholders = ", ".join("?" for _ in reconciliation_ids)
-            clauses.append(f"(({missing_result}) or id in ({placeholders}))")
+            clauses.append(f"(({missing_result}) or {pending} or id in ({placeholders}))")
             params.extend(reconciliation_ids)
         else:
-            clauses.append(f"({missing_result})")
+            clauses.append(f"(({missing_result}) or {pending})")
     where = " and ".join(clauses) or "1=1"
     with _connect(path) as db:
         return _serialize(
