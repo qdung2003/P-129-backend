@@ -10,6 +10,7 @@ from src.api.chatbot_routes import router as chatbot_router
 from src.api.routes import router
 from src.chatbot import repository as chatbot_repository
 from src.config import get_settings, tat_langsmith_neu_thieu_key
+from src.services import alert_delivery
 from src.services import incident_pipeline, incident_store, sensor_data_second
 from src.services.runtime_version import dau_van_tay_code
 
@@ -105,12 +106,16 @@ async def lifespan(app: FastAPI):
         name="incident-het-han",
     )
 
+    alert_stop = asyncio.Event()
+    alert_task = asyncio.create_task(alert_delivery.worker(alert_stop), name="alert-delivery")
     try:
         yield
     finally:
         print("Shutting down...")
         stop_het_han.set()
         await _cho_worker_dung(het_han_task)
+        alert_stop.set()
+        await _cho_worker_dung(alert_task)
         stop_mo_phong.set()
         if mo_phong_task is not None:
             await _cho_worker_dung(mo_phong_task)

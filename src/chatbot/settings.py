@@ -1,11 +1,5 @@
-"""Cấu hình riêng của chatbot, đọc từ cùng file .env của backend (không sửa src/config.py).
+"""Sensor queries require CHATBOT_DB_USER and CHATBOT_DB_PASSWORD."""
 
-Mọi biến đều tuỳ chọn. Biến duy nhất nên đặt khi triển khai thật:
-    CHATBOT_DB_USER / CHATBOT_DB_PASSWORD  - tài khoản Postgres CHỈ-ĐỌC 2 bảng cảm biến
-                                              (tạo bằng src/sql/chatbot_readonly.sql).
-Để trống thì chatbot dùng DB_USER / DB_PASSWORD hiện có (khi đó quyền chỉ-đọc 2 bảng
-được ép bằng code, xem repository.py).
-"""
 
 from __future__ import annotations
 
@@ -27,7 +21,7 @@ class ChatbotSettings(BaseSettings):
 
     chatbot_enabled: bool = True
 
-    # Tài khoản DB riêng cho chatbot (tuỳ chọn). Host/port/tên DB lấy từ DB_* sẵn có.
+    # Tài khoản DB riêng cho chatbot (bắt buộc khi truy vấn). Host/port/tên DB lấy từ DB_* sẵn có.
     chatbot_db_user: str = ""
     chatbot_db_password: str = ""
 

@@ -45,7 +45,7 @@ from src.agents.tools.llm_advisor import TIMEOUT_EMERGENCY, TIMEOUT_HIGH, incide
 from src.agents.tools.notification_stub import gui_thong_bao
 from src.config import get_settings
 from src.models.schemas import KetQuaBuoc3, ten_vi_tri
-from src.services import incident_advice, incident_store
+from src.services import alert_delivery, incident_advice, incident_store
 from src.services.incident_store import TRANG_THAI_CHO_DUYET, SupabaseStoreError
 from src.services.sensor_detection import BoPhatHienCamBien
 
@@ -220,6 +220,7 @@ async def xu_ly_so_do(sensor_row: dict[str, Any]) -> dict[str, Any]:
             GIAY_BINH_THUONG_KET_THUC_DOT
         ):
             _dot_canh_bao[can_ho] = None  # bình thường liên tục đủ lâu: hết đợt
+            await alert_delivery.notify(can_ho, "close", thoi_gian, 0)
         return ket_qua_tra
     if trang_thai not in ("theo_doi", "canh_bao"):
         return ket_qua_tra  # bản tin cũ / trùng thời điểm / chưa có nhãn trong 10 mảng: không đổi đợt
@@ -227,6 +228,13 @@ async def xu_ly_so_do(sensor_row: dict[str, Any]) -> dict[str, Any]:
     _binh_thuong_tu.pop(can_ho, None)
     if trang_thai == "theo_doi":
         dot = _dot_cho_muc_thap(can_ho, thoi_gian)
+        await alert_delivery.notify(
+            can_ho,
+            ket_qua.get("muc_do"),
+            thoi_gian,
+            get_settings().noi_tiep_dot_canh_bao_toi_da_giay,
+            reading=sensor_row,
+        )
         # Đợt đã có sự cố (Cao/Khẩn cấp) thì BQL và cư dân đã được báo qua sự cố đó.
         if ket_qua["muc_do"] == "trung_binh" and dot.su_kien_id is None and not dot.da_bao_trung_binh:
             dot.da_bao_trung_binh = True
@@ -235,6 +243,15 @@ async def xu_ly_so_do(sensor_row: dict[str, Any]) -> dict[str, Any]:
         return ket_qua_tra
 
     su_co = await _mo_hoac_gop_su_co(can_ho, ket_qua, thoi_gian)
+    if su_co.get("su_kien_id"):
+        await alert_delivery.notify(
+            can_ho,
+            ket_qua["muc_do"],
+            thoi_gian,
+            get_settings().noi_tiep_dot_canh_bao_toi_da_giay,
+            su_co["su_kien_id"],
+            reading=sensor_row,
+        )
     return {**ket_qua_tra, **su_co}
 
 
@@ -542,6 +559,7 @@ async def quet_het_han(now: datetime | None = None, *, so_toi_da: int = 200) -> 
                     continue
                 logger.warning("[HITL ESCALATE] Sự cố %s | căn %s quá hạn ở mức Cao", su_kien_id, su_co["can_ho"])
             so_xu_ly += 1
+            await alert_delivery.notify(su_co["can_ho"], None, now, 0, su_kien_id, overdue=True)
         except SupabaseStoreError as exc:
             if exc.status_code in (404, 409):  # BQL vừa quyết định cùng lúc
                 logger.info("Bỏ qua hết hạn sự cố %s: %s", su_kien_id, exc.detail)
