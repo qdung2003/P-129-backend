@@ -3,11 +3,11 @@
 Mỗi bản tin qua kiem_tra_rule trước khi vào luồng sự cố (mqtt_service.xu_ly_dong_cam_bien_realtime, kể cả
 route /telemetry/mqtt), nên 10 mảng nhãn (agents/tools/mang_nhan.py) có phần tử cho (vị trí, thời điểm)
 của bản tin:
-- mức cảm biến = max(nhãn threshold, nhãn speed);
+- T1/T2 từng cảm biến từ nhãn; s = T1 + T2/2; mức cảm biến = map(s);
 - nhãn null (cảm biến lỗi): dùng nhãn khác null gần nhất của cảm biến đó trong
   noi_tiep_dot_canh_bao_toi_da_giay trước đó (giữ mức khi mất đầu dò, như rule_threshold); quá thời gian
   đó là không rõ, không góp vào mức;
-- mức vị trí = mức cảm biến cao nhất;
+- rò nước / rò gas / cháy (√ nhiệt×khói; thiếu một đầu: s còn lại + 2); mức vị trí = max 3 loại;
 - du_dau_do: phần tử không có nhãn null. Chỉ số đo đủ đầu dò mới tính vào chuỗi bình thường kết thúc đợt.
 Không có phần tử (bản tin chưa qua rule) → trạng thái "chua_co_nhan": luồng sự cố không đổi đợt.
 
@@ -23,7 +23,15 @@ from typing import Any
 from src.agents.nodes.detect_anomaly import hop_nhat_buoc2, tinh_do_la
 from src.agents.tools.isolation_forest import mo_ta_do_la
 from src.agents.tools.mang_nhan import CAM_BIEN, Nhan, lay_bo_dem_nhan
-from src.agents.tools.rule_threshold import BANG_T1, BANG_T2, CAC_COT, toc_do_tang
+from src.agents.tools.rule_threshold import (
+    BANG_T1,
+    BANG_T2,
+    CAC_COT,
+    COT_KHOI,
+    COT_NHIET,
+    gop_su_co,
+    toc_do_tang,
+)
 from src.config import get_settings
 from src.models.schemas import DuLieuCamBien, KetQuaBuoc3, KetQuaRule, KetQuaTuongQuan, MucNguyHiem
 from src.services.sensor_data_second import VI_TRI_HOP_LE, lay_bo_dem
@@ -72,7 +80,13 @@ def _muc_tu_nhan(nhan_theo_luc: dict[datetime, Nhan], t: datetime) -> tuple[dict
     return threshold, speed, giu_muc
 
 
-def _ly_do(threshold: dict[str, int], speed: dict[str, int], giu_muc: list[str]) -> list[str]:
+def _ly_do(
+    threshold: dict[str, int],
+    speed: dict[str, int],
+    giu_muc: list[str],
+    muc_cam_bien: dict[str, int],
+    ly_do_loai: tuple[str, ...] = (),
+) -> list[str]:
     """Mã lý do cùng dạng KetQuaRule.ly_do_rule của rule_threshold, vd "khoi_ppm_t1_canh_bao_uu_tien"."""
     ly_do: list[str] = []
     for cot in CAC_COT:
@@ -80,7 +94,9 @@ def _ly_do(threshold: dict[str, int], speed: dict[str, int], giu_muc: list[str])
             ly_do.append(f"{cot}_t1_{BANG_T1[cot][threshold[cot] - 1].phan_loai}")
         if speed[cot]:
             ly_do.append(f"{cot}_t2_{BANG_T2[cot][speed[cot] - 1].phan_loai}")
-        if cot in giu_muc and max(threshold[cot], speed[cot]) >= MucNguyHiem.THAP:
+    ly_do.extend(ly_do_loai)
+    for cot in CAC_COT:
+        if cot in giu_muc and muc_cam_bien[cot] >= MucNguyHiem.THAP:
             ly_do.append(f"{cot}_giu_muc_mat_dau_do")
     return ly_do
 
@@ -133,8 +149,12 @@ class BoPhatHienCamBien:
         self._moc_cuoi[can_ho] = timestamp
 
         threshold, speed, giu_muc = _muc_tu_nhan(nhan_theo_luc, timestamp)
-        muc_cam_bien = {cot: max(threshold[cot], speed[cot]) for cot in CAC_COT}
-        muc = MucNguyHiem(max(muc_cam_bien.values()))
+        hien_tai = nhan_theo_luc[timestamp]
+        thieu_nhiet = hien_tai["temp_threshold"] is None and COT_NHIET not in giu_muc
+        thieu_khoi = hien_tai["smoke_threshold"] is None and COT_KHOI not in giu_muc
+        gop = gop_su_co(threshold, speed, thieu_nhiet=thieu_nhiet, thieu_khoi=thieu_khoi)
+        muc_cam_bien = gop.muc_tung_cam_bien
+        muc = MucNguyHiem(gop.muc_rule)
         ket_qua: dict[str, Any] = {
             "trang_thai": (
                 "binh_thuong" if muc == MucNguyHiem.AN_TOAN else "canh_bao" if muc >= MucNguyHiem.CAO else "theo_doi"
@@ -162,7 +182,7 @@ class BoPhatHienCamBien:
 
         ket_qua_rule = KetQuaRule(
             muc_rule=muc,
-            ly_do_rule=_ly_do(threshold, speed, giu_muc),
+            ly_do_rule=_ly_do(threshold, speed, giu_muc, muc_cam_bien, gop.ly_do_loai),
             chi_tiet_vuot_nguong=chi_tiet,
             muc_tung_cam_bien=muc_cam_bien,
             t2_tung_cam_bien=toc_do,

@@ -23,8 +23,10 @@ mới đã được thêm vào đó trước khi gọi kiem_tra_rule. Mỗi cả
 
 Mức của mỗi đường = dòng cao nhất đạt được (0 nếu không dòng nào đạt). Chưa đủ số đo liên tiếp
 (hai số đo cách nhau quá khoang_cach_mau_toi_da_giay là mất liên tục) thì dòng đó chưa đạt.
-Số đo 1 lần/giây nên N số đo ứng với N giây. Mức cảm biến = mức cao hơn của hai đường; mức vị
-trí = mức cảm biến cao nhất.
+Số đo 1 lần/giây nên N số đo ứng với N giây. Số gộp cảm biến s = T1 + T2/2; mức cảm biến =
+map(s) ([0,1)=An toàn … ≥4=Khẩn cấp). Ba loại: rò nước = s nước, rò gas = s gas, cháy =
+√(s nhiệt × s khói) (thiếu một đầu dò nhiệt/khói không giữ được mức: s còn lại + 2). Mức vị
+trí = max mức ba loại.
 
 Giữ mức khi mất đầu dò: đầu dò mất (bản tin không còn số đo của nó), hoặc vừa có lại nhưng đoạn
 số đo mới chưa đủ T3 + 4 số đo của một dòng, thì dòng đó xét ở cuối đoạn liên tục trước (mức cuối
@@ -42,7 +44,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from math import fsum
+from math import fsum, sqrt
 from threading import Lock
 
 from src.agents.tools.mang_nhan import lay_bo_dem_nhan
@@ -128,6 +130,88 @@ BANG_T2: dict[str, tuple[Dong, ...]] = {
     ),
 }
 CAC_COT = tuple(BANG_T1)
+COT_NHIET, COT_KHOI, COT_GAS, COT_NUOC = "nhiet_do_C", "khoi_ppm", "gas_pct_lel", "muc_nuoc_cm"
+
+
+def so_gop(t1: int, t2: int) -> float:
+    """T1 + T2/2; T1/T2 ∈ {0..4}."""
+    return int(t1) + int(t2) / 2.0
+
+
+def map_muc_gop(s: float) -> int:
+    """[0,1)=0, [1,2)=1, [2,3)=2, [3,4)=3, ≥4=4."""
+    if s < 1:
+        return 0
+    if s < 2:
+        return 1
+    if s < 3:
+        return 2
+    if s < 4:
+        return 3
+    return 4
+
+
+@dataclass(frozen=True)
+class GopSuCo:
+    so_gop_cam_bien: dict[str, float]
+    muc_tung_cam_bien: dict[str, int]
+    so_chay: float
+    so_gas: float
+    so_nuoc: float
+    muc_chay: int
+    muc_gas: int
+    muc_nuoc: int
+    muc_rule: int
+    loai_su_co: tuple[str, ...]
+    ly_do_loai: tuple[str, ...]
+
+
+def gop_su_co(
+    threshold: dict[str, int],
+    speed: dict[str, int],
+    *,
+    thieu_nhiet: bool = False,
+    thieu_khoi: bool = False,
+) -> GopSuCo:
+    """Gộp T1/T2 thành 3 điểm sự cố; muc_rule = max mức rò nước, rò gas, cháy."""
+    s = {cot: so_gop(int(threshold.get(cot, 0) or 0), int(speed.get(cot, 0) or 0)) for cot in CAC_COT}
+    muc_cb = {cot: map_muc_gop(s[cot]) for cot in CAC_COT}
+    s_n, s_k = s[COT_NHIET], s[COT_KHOI]
+    if thieu_nhiet and thieu_khoi:
+        so_chay = 0.0
+    elif thieu_nhiet:
+        so_chay = s_k + 2
+    elif thieu_khoi:
+        so_chay = s_n + 2
+    else:
+        so_chay = sqrt(s_n * s_k)
+    so_gas, so_nuoc = s[COT_GAS], s[COT_NUOC]
+    muc_chay, muc_gas, muc_nuoc = map_muc_gop(so_chay), map_muc_gop(so_gas), map_muc_gop(so_nuoc)
+    loai: list[str] = []
+    ly_do: list[str] = []
+    if muc_chay >= THAP:
+        loai.append("fire")
+        ly_do.append("chay")
+    if muc_gas >= THAP:
+        loai.append("gas")
+        ly_do.append("ro_gas")
+    if muc_nuoc >= THAP:
+        loai.append("flood")
+        ly_do.append("ro_nuoc")
+    return GopSuCo(
+        so_gop_cam_bien=s,
+        muc_tung_cam_bien=muc_cb,
+        so_chay=so_chay,
+        so_gas=so_gas,
+        so_nuoc=so_nuoc,
+        muc_chay=muc_chay,
+        muc_gas=muc_gas,
+        muc_nuoc=muc_nuoc,
+        muc_rule=max(muc_chay, muc_gas, muc_nuoc),
+        loai_su_co=tuple(loai),
+        ly_do_loai=tuple(ly_do),
+    )
+
 
 SO_BO_MOI_DAU = 2  # sau khi xếp theo giá trị: bỏ 2 số nhỏ nhất và 2 số lớn nhất
 SO_DO_THAM_CHIEU_T2 = 2 * SO_BO_MOI_DAU + 1  # 5: trung vị loại được tối đa 2 số đo sai
@@ -360,7 +444,6 @@ def _tinh(can_ho: str, t: datetime) -> KetQuaRule:
     so_do = _so_do_vi_tri(can_ho, t)
     settings = get_settings()
     cua_so_hien_thi = int(settings.cua_so_t2_giay)
-    muc_cam_bien: dict[str, int] = {}
     muc_threshold: dict[str, int] = {}
     muc_speed: dict[str, int] = {}
     du_du_lieu: dict[str, bool] = {}
@@ -368,8 +451,12 @@ def _tinh(can_ho: str, t: datetime) -> KetQuaRule:
     ly_do: list[str] = []
     chi_tiet: dict[str, float] = {}
     cam_bien_giu_muc: list[str] = []
+    thieu: dict[str, bool] = {}
+    dong_theo_cot: dict[str, tuple] = {}
+    chuoi_theo_cot: dict[str, ChuoiSoDo] = {}
     for cot in CAC_COT:
         chuoi = _chuoi(so_do, cot)
+        chuoi_theo_cot[cot] = chuoi
         cac_doan = _cac_doan(chuoi, t)
         # Đầu dò đang mất: số đo cuối của cảm biến đã quá khoảng liên tục (vẫn trong thời gian giữ mức).
         mat_dau_do = bool(cac_doan) and (t - chuoi[-1][0]).total_seconds() > settings.khoang_cach_mau_toi_da_giay
@@ -381,27 +468,38 @@ def _tinh(can_ho: str, t: datetime) -> KetQuaRule:
                 t2_cam_bien[cot] = round(toc_do, 4)
         dong_t1, t1_doan_truoc = _dong_t1_giu_muc(cac_doan, BANG_T1[cot])
         dong_t2, t2_doan_truoc = _dong_t2_giu_muc(cac_doan, cot, BANG_T2[cot])
+        dong_theo_cot[cot] = (dong_t1, t1_doan_truoc, dong_t2, t2_doan_truoc, mat_dau_do)
         muc_threshold[cot] = int(dong_t1.muc) if dong_t1 else int(MucNguyHiem.AN_TOAN)
         muc_speed[cot] = int(dong_t2.muc) if dong_t2 else int(MucNguyHiem.AN_TOAN)
-        muc_cam_bien[cot] = max(muc_threshold[cot], muc_speed[cot])
+        thieu[cot] = (not chuoi or mat_dau_do) and dong_t1 is None and dong_t2 is None
         if dong_t1:
             ly_do.append(f"{cot}_t1_{dong_t1.phan_loai}")
         if dong_t2:
             ly_do.append(f"{cot}_t2_{dong_t2.phan_loai}")
-        # Mức có được đường nào xác nhận bằng số đo hiện tại (không phải đoạn trước) không.
+
+    gop = gop_su_co(
+        muc_threshold,
+        muc_speed,
+        thieu_nhiet=thieu[COT_NHIET],
+        thieu_khoi=thieu[COT_KHOI],
+    )
+    muc_cam_bien = gop.muc_tung_cam_bien
+    ly_do.extend(gop.ly_do_loai)
+    for cot in CAC_COT:
+        dong_t1, t1_doan_truoc, dong_t2, t2_doan_truoc, mat_dau_do = dong_theo_cot[cot]
         so_do_moi_xac_nhan = any(
-            dong is not None and int(dong.muc) == muc_cam_bien[cot] and not doan_truoc
+            dong is not None and not doan_truoc
             for dong, doan_truoc in ((dong_t1, t1_doan_truoc), (dong_t2, t2_doan_truoc))
         )
         if mat_dau_do or (muc_cam_bien[cot] >= THAP and not so_do_moi_xac_nhan):
             cam_bien_giu_muc.append(cot)
             if muc_cam_bien[cot] >= THAP:
                 ly_do.append(f"{cot}_giu_muc_mat_dau_do")
-        if muc_cam_bien[cot] >= THAP:
-            chi_tiet[cot] = chuoi[-1][1]  # số đo mới nhất của cảm biến
+        if muc_cam_bien[cot] >= THAP and chuoi_theo_cot[cot]:
+            chi_tiet[cot] = chuoi_theo_cot[cot][-1][1]
 
     return KetQuaRule(
-        muc_rule=MucNguyHiem(max(muc_cam_bien.values())),
+        muc_rule=MucNguyHiem(gop.muc_rule),
         ly_do_rule=ly_do,
         chi_tiet_vuot_nguong=chi_tiet,
         muc_tung_cam_bien=muc_cam_bien,

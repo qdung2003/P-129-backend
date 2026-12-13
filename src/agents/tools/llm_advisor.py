@@ -39,7 +39,6 @@ from src.agents.tools.action_policy import (
     FLOOD,
     GAS,
     auto_actions,
-    detect_incidents,
     proposable_actions,
 )
 from src.config import get_settings
@@ -90,14 +89,17 @@ class _LLMOut(BaseModel):
 # Loại sự cố của 1 kết quả Bước 3
 # ----------------------------------------------------------------------
 def incidents_of(kq3: KetQuaBuoc3) -> list[str]:
-    """Loại sự cố suy từ các cảm biến đạt mức cao nhất của vị trí. Cảm biến ở mức thấp hơn không
-    quyết định loại sự cố: gas Khẩn cấp kèm nước Thấp chỉ là sự cố gas, không tự đóng van nước.
-    [] nếu không cảm biến nào từ mức Thấp trở lên."""
-    muc_tung_cam_bien = kq3.ket_qua_buoc2.ket_qua_rule.muc_tung_cam_bien
-    cao_nhat = max(muc_tung_cam_bien.values(), default=int(MucNguyHiem.AN_TOAN))
-    if cao_nhat < MucNguyHiem.THAP:
-        return []
-    return detect_incidents([cot for cot, muc in muc_tung_cam_bien.items() if muc == cao_nhat])
+    """Loại sự cố từ điểm rò nước / rò gas / cháy (mã chay, ro_gas, ro_nuoc trong ly_do_rule).
+    [] nếu không loại nào từ mức Thấp trở lên."""
+    ly_do = kq3.ket_qua_buoc2.ket_qua_rule.ly_do_rule
+    found: list[str] = []
+    if "chay" in ly_do:
+        found.append(FIRE)
+    if "ro_gas" in ly_do:
+        found.append(GAS)
+    if "ro_nuoc" in ly_do:
+        found.append(FLOOD)
+    return found
 
 
 # ----------------------------------------------------------------------

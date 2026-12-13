@@ -105,9 +105,10 @@ class Settings(BaseSettings):
     @property
     def sensor_database_url(self) -> str:
         """Connection URL (biến DB_*) cho các bảng cảm biến: sensor, sensor_data_second, sensor_data_minute."""
+        sslmode = "prefer" if self.db_host in {"localhost", "127.0.0.1", "::1"} else "require"
         return (
             f"postgresql+psycopg2://{self.db_user}:{self.db_password}"
-            f"@{self.db_host}:{self.db_port}/{self.db_name}?sslmode=require"
+            f"@{self.db_host}:{self.db_port}/{self.db_name}?sslmode={sslmode}"
         )
 
     # Học máy để hiểu dữ liệu (docs/detection_architecture.md mục 4.4): học trên số đo gộp theo

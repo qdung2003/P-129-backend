@@ -343,7 +343,8 @@ def dong_ly_do(ly_do_phat_hien: Any) -> list[dict[str, Any]]:
     if not isinstance(ly_do_phat_hien, str):
         return []
     cac_ma = [ma.strip() for ma in ly_do_phat_hien.split(";") if ma.strip()]
-    tach = [(ma, tach_ma_ly_do(ma)) for ma in cac_ma]
+    ma_loai = {"chay", "ro_gas", "ro_nuoc"}
+    tach = [(ma, tach_ma_ly_do(ma)) for ma in cac_ma if ma not in ma_loai]
     if la := [ma for ma, muc in tach if muc is None]:
         logger.warning("Không lưu mã lý do phát hiện không tách được: %s", ", ".join(la))
     hop_le = [muc for _, muc in tach if muc is not None]

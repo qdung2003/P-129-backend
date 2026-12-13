@@ -66,10 +66,10 @@ class KetQuaRule(BaseModel):
     muc_rule: MucNguyHiem
     ly_do_rule: list[str] = Field(default_factory=list)
     chi_tiet_vuot_nguong: dict[str, float] = Field(default_factory=dict)  # giá trị cảm biến >= Thấp
-    muc_tung_cam_bien: dict[str, int] = Field(default_factory=dict)  # cột -> MucNguyHiem
+    muc_tung_cam_bien: dict[str, int] = Field(default_factory=dict)  # cột -> map(T1 + T2/2)
     t2_tung_cam_bien: dict[str, float] = Field(default_factory=dict)  # cột -> tốc độ tăng /giây
     # Mức riêng từng đường, 0-4: threshold = T1 + T3 (giá trị), speed = T2 + T3 (tốc độ tăng).
-    # muc_tung_cam_bien = max của hai đường.
+    # muc_tung_cam_bien = map(T1 + T2/2); muc_rule = max mức rò nước, rò gas, cháy.
     muc_threshold_tung_cam_bien: dict[str, int] = Field(default_factory=dict)  # cột -> 0-4
     muc_speed_tung_cam_bien: dict[str, int] = Field(default_factory=dict)  # cột -> 0-4
     du_du_lieu_tung_cam_bien: dict[str, bool] = Field(default_factory=dict)
