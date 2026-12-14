@@ -6,6 +6,8 @@ nằm ở test_chatbot_pg.py (chỉ chạy khi đặt CHATBOT_TEST_PG=1).
 
 from __future__ import annotations
 
+import asyncio
+import json as _json
 from datetime import datetime
 
 import pytest
@@ -15,11 +17,11 @@ from langchain_core.messages import AIMessage
 
 from src.api.auth import _encode_session
 from src.api.chatbot_routes import _dem_ngay, _lan_goi, router as chatbot_router
-from src.chatbot import audit, grounding, policy, repository, service, tools
+from src.chatbot import audit, grounding, live, policy, repository, service, tools
 from src.chatbot.settings import get_chatbot_settings
+from src.config import get_settings
 from src.models.schemas import DuLieuCamBien
 from src.services import incident_store, so_do_gan_nhat
-from src.config import get_settings
 
 KEY = "test-signing-key-0123456789"
 
@@ -416,12 +418,6 @@ def test_gioi_han_theo_ngay(client, monkeypatch):
 
 
 # ============================================================================ v4: đồng bộ với Tổng quan
-import asyncio
-import json as _json
-
-from src.chatbot import live
-
-
 def them_ram(vi_tri, utc="2026-12-10T02:25:00+00:00", nhiet=28.0, khoi=3.0, gas=0.2, nuoc=0.0):
     """Đưa 1 số đo vào RAM đúng đường Dashboard dùng (so_do_gan_nhat.them). 02:25 UTC = 09:25 giờ VN."""
     so_do_gan_nhat.them(DuLieuCamBien(timestamp=utc, can_ho=str(vi_tri), nhiet_do_C=nhiet, khoi_ppm=khoi,
@@ -493,7 +489,7 @@ def test_cong_tac_live_tat_thi_chi_doc_db(moi_truong, monkeypatch):
 
 
 # ---- đúng kịch bản lỗi: DB dừng ở 22:55 hôm trước, Tổng quan đang hiện số mới
-def test_kich_ban_L129_206_khong_con_tra_so_cu(client, monkeypatch):
+def test_kich_ban_l129_206_khong_con_tra_so_cu(client, monkeypatch):
     them_ram(1, nhiet=28.0)                       # Tổng quan: căn 1 đang 28 °C
     db_cu(monkeypatch, nhiet=24.1)                # bảng chatbot từng đọc: 22:55 hôm trước
     dat_llm(monkeypatch, [goi_tool("get_latest_reading", {}), AIMessage(content="Căn hộ 1: nhiệt độ 28 °C lúc 09:25 10/12/2026.")])

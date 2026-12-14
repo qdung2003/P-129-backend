@@ -20,10 +20,10 @@ pytestmark = pytest.mark.skipif(os.getenv("CHATBOT_TEST_PG") != "1", reason="cáº
 
 from src.api.auth import CurrentUser  # noqa: E402
 from src.chatbot import live, policy, repository, service  # noqa: E402
-from src.models.schemas import DuLieuCamBien  # noqa: E402
-from src.services import so_do_gan_nhat  # noqa: E402
 from src.chatbot.settings import get_chatbot_settings  # noqa: E402
 from src.config import get_settings  # noqa: E402
+from src.models.schemas import DuLieuCamBien  # noqa: E402
+from src.services import so_do_gan_nhat  # noqa: E402
 
 GIO_VN = repository.GIO_VN
 

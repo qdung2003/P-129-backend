@@ -13,8 +13,7 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from src.chatbot import audit, live
-from src.chatbot import repository as repo
+from src.chatbot import audit, live, repository as repo
 from src.chatbot.policy import LoiDauVaoError, SaiQuyenError, phan_quyen_vi_tri
 from src.chatbot.repository import GIO_VN
 from src.chatbot.settings import get_chatbot_settings

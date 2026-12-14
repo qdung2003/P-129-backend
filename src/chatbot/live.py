@@ -15,7 +15,7 @@ Module này dùng CÙNG thứ tự trên cho từng vị trí và tôn trọng c
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from src.chatbot import repository as repo
@@ -31,7 +31,7 @@ def _doc_gio(value: Any) -> datetime | None:
         moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def _so(value: Any) -> float | None:
@@ -85,6 +85,7 @@ def doc_moi_nhat_dong_bo(ids: list[int]) -> list[dict[str, Any]]:
                 ket_qua[i] = {"vi_tri": str(i), "ten_vi_tri": repo._ten_vi_tri(i), "co_du_lieu": False,
                               "ghi_chu": "Chưa nhận được số đo trực tiếp nào"}
         else:
+            ghi_chu_thieu = "Chưa có số đo trực tiếp và không có bản ghi đã lưu"
             try:
                 for r in repo.doc_moi_nhat(thieu):
                     r["nguon"] = "da_luu"
@@ -93,9 +94,15 @@ def doc_moi_nhat_dong_bo(ids: list[int]) -> list[dict[str, Any]]:
                 if not ket_qua:
                     raise  # không có gì để trả: để công cụ báo lỗi chung
                 log.warning("chatbot: không đọc được bản ghi đã lưu cho %s: %s", thieu, type(exc).__name__)
-                for i in thieu:
-                    ket_qua[i] = {"vi_tri": str(i), "ten_vi_tri": repo._ten_vi_tri(i), "co_du_lieu": False,
-                                  "ghi_chu": "Chưa có số đo trực tiếp và không đọc được bản ghi đã lưu"}
+                ghi_chu_thieu = "Chưa có số đo trực tiếp và không đọc được bản ghi đã lưu"
+            for i in thieu:
+                if i not in ket_qua:
+                    ket_qua[i] = {
+                        "vi_tri": str(i),
+                        "ten_vi_tri": repo._ten_vi_tri(i),
+                        "co_du_lieu": False,
+                        "ghi_chu": ghi_chu_thieu,
+                    }
     return [ket_qua[i] for i in ids]
 
 
