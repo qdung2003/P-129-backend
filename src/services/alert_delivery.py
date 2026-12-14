@@ -8,6 +8,7 @@ import re
 import smtplib
 import sqlite3
 import ssl
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -27,11 +28,21 @@ def mode():
     return os.getenv("ALERT_MODE", "off")
 
 
+def _alert_root():
+    root = Path(os.getenv("ALERT_DIR", str(Path.home() / ".p129-alerts")))
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return root
+    except OSError as exc:
+        fallback = Path(tempfile.gettempdir()) / "p129-alerts"
+        fallback.mkdir(mode=0o700, parents=True, exist_ok=True)
+        log.warning("ALERT_DIR unusable (%s: %s), using %s", root, exc, fallback)
+        return fallback
+
+
 @contextmanager
 def database():
-    root = Path(os.getenv("ALERT_DIR", str(Path.home() / ".p129-alerts")))
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    db = sqlite3.connect(root / ("live.db" if mode() == "live" else "demo.db"))
+    db = sqlite3.connect(_alert_root() / ("live.db" if mode() == "live" else "demo.db"))
     db.row_factory = sqlite3.Row
     try:
         with db:
@@ -52,7 +63,11 @@ def database():
 def recipients():
     path = os.getenv("ALERT_CONTACTS")
     if path:
-        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        file = Path(path)
+        if not file.is_file():
+            log.error("ALERT_CONTACTS missing: %s", file)
+            return {}
+        return json.loads(file.read_text(encoding="utf-8-sig"))
     if mode() == "live":
         raise ValueError("ALERT_CONTACTS required")
     return {"bql-demo": {"role": "admin", "email": "bql@example.invalid", "push": "bql-demo"},
@@ -124,7 +139,7 @@ async def notify(apt, level, moment, gap, incident=None, overdue=False, reading=
     try:
         await asyncio.to_thread(record, apt, level, moment.timestamp(), gap, incident, overdue, reading)
     except Exception as exc:
-        log.error("Alert enqueue failed: %s", type(exc).__name__)
+        log.error("Alert enqueue failed: %s: %s", type(exc).__name__, exc)
 
 
 def _send_brevo(msg, address):

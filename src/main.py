@@ -164,6 +164,12 @@ app.include_router(router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(chatbot_router, prefix="/api/v1")
 
+@app.get("/")
+@app.head("/")
+async def root():
+    return {"status": "ok"}
+
+
 @app.get("/health")
 async def health():
     from src.services import sensor_simulator
