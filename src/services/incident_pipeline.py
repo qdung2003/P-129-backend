@@ -7,7 +7,8 @@
 - Gộp theo đợt cảnh báo: mỗi căn một sự cố cho tới khi hết đợt. Sự cố đang chờ được nâng mức
   Cao → Khẩn cấp khi bằng chứng mới nặng hơn, và được cập nhật khi đợt có thêm loại sự cố ở đúng
   mức của sự cố (vd nhiệt lên Cao trong lúc sự cố rò gas Cao đang chờ). Nếu sự cố của đợt đã được
-  quyết định mà mức mới cao hơn hoặc có loại sự cố mới thì mở sự cố mới.
+  quyết định mà mức mới cao hơn hoặc có loại sự cố mới thì mở sự cố mới. Sau từ chối 300 giây,
+  nếu bằng chứng mới vẫn Cao/Khẩn cấp thì mở sự cố mới để nhắc BQL, không đổi quyết định cũ.
 - Tư vấn và lệnh (incident_advice.py): loại sự cố lấy từ cảm biến ở mức cao nhất. Mở sự cố ngay
   với hướng dẫn và đề xuất soạn sẵn; ở mức Khẩn cấp (kể cả khi nâng mức hoặc thêm loại) tự chạy
   lệnh `auto` của action_policy trước. LLM tư vấn (llm_advisor) chạy nền rồi cập nhật giải thích,
@@ -55,6 +56,8 @@ THONG_BAO_CHO_BQL = "BQL quyết định duyệt hoặc từ chối hành độn
 _HANG_MUC = {"cao": 1, "khan_cap": 2}
 _SO_LAN_THU_CAP_NHAT = 3
 GIAY_BINH_THUONG_KET_THUC_DOT = 60
+GIAY_NHAC_LAI_SAU_TU_CHOI = 300
+GIAY_KIEM_TRA_QUYET_DINH = 30
 
 
 @dataclass
@@ -66,6 +69,7 @@ class _Dot:
     muc_do: str | None = None  # mức của sự cố đó: "cao" | "khan_cap"
     loai_su_co: frozenset[str] = frozenset()  # loại sự cố đã ghi vào sự cố
     da_bao_trung_binh: bool = False
+    kiem_tra_quyet_dinh_luc: datetime | None = None  # giới hạn đọc kho khi mức không thay đổi
     # Đợt bắt đầu khi chưa biết gì về căn (vừa khởi động): sự cố đang chờ trong kho có thể thuộc đợt này.
     tra_kho: bool = False
 
@@ -425,15 +429,27 @@ async def _mo_hoac_gop_su_co(can_ho: str, ket_qua: dict[str, Any], thoi_gian: da
 async def _gop_vao_su_co(
     dot: _Dot, can_ho: str, ket_qua: dict[str, Any], kq3: KetQuaBuoc3 | None
 ) -> dict[str, Any] | None:
-    """Gộp cảnh báo vào sự cố của đợt: nâng mức nếu nặng hơn, cập nhật nếu cùng mức mà có loại sự cố
-    mới, còn lại chỉ gộp. None = sự cố đã được quyết định mà cảnh báo này cần sự cố mới."""
+    """Gộp cảnh báo; sau từ chối 300 giây, bằng chứng mới vẫn nguy hiểm thì mở sự cố mới.
+    None = cần sự cố mới; không sửa hay thực thi lại quyết định cũ."""
     su_kien_id, muc_moi = dot.su_kien_id, ket_qua["muc_do"]
     nang_muc = _HANG_MUC[muc_moi] > _HANG_MUC[dot.muc_do]
     loai_moi = muc_moi == dot.muc_do and kq3 is not None and bool(set(incidents_of(kq3)) - dot.loai_su_co)
+    now = datetime.now(UTC)
     if not (nang_muc or loai_moi):
+        if dot.kiem_tra_quyet_dinh_luc is None or now >= dot.kiem_tra_quyet_dinh_luc:
+            dot.kiem_tra_quyet_dinh_luc = now + timedelta(seconds=GIAY_KIEM_TRA_QUYET_DINH)
+            current = await incident_store.get_history_item(su_kien_id)
+            if current is not None and current["trang_thai"] == "tu_choi":
+                decided = _doc_thoi_gian(current.get("quyet_dinh_luc"))
+                sample = _mau_cuoi(ket_qua)
+                if decided is not None:
+                    remind_at = decided + timedelta(seconds=GIAY_NHAC_LAI_SAU_TU_CHOI)
+                    if now >= remind_at and sample is not None and sample > decided:
+                        return None
+                    if now < remind_at:
+                        dot.kiem_tra_quyet_dinh_luc = min(dot.kiem_tra_quyet_dinh_luc, remind_at)
         return {"su_kien_id": su_kien_id, "tao_moi": False, "nang_muc": False}
 
-    now = datetime.now(UTC)
     gan_day = await incident_store.hanh_dong_gan_day(can_ho)
 
     def bien_doi(current: dict[str, Any]) -> ThayDoi:

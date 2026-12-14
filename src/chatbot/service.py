@@ -13,9 +13,8 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
 from src.api.auth import CurrentUser
-from src.chatbot import audit, grounding, policy
-from src.chatbot import repository
-from src.chatbot.policy import LoiDauVao, SaiQuyen
+from src.chatbot import audit, grounding, policy, repository
+from src.chatbot.policy import LoiDauVaoError, SaiQuyenError
 from src.chatbot.prompts import PROMPT_VERSION, build_system_prompt
 from src.chatbot.repository import GIO_VN
 from src.chatbot.settings import get_chatbot_settings
@@ -28,7 +27,7 @@ _semaphore: asyncio.Semaphore | None = None
 _da_kiem_tra_quyen = False
 
 
-class ChatbotKhongSanSang(Exception):
+class ChatbotKhongSanSangError(Exception):
     """Chưa cấu hình (thiếu OPENAI_API_KEY / DB) hoặc đang tắt."""
 
 
@@ -129,7 +128,7 @@ def _ghi_audit(request_id: str, user: CurrentUser, message: str, n_history: int,
 
 
 async def tra_loi(user: CurrentUser, message: str, history: list[LuotHoiThoai]) -> KetQuaChat:
-    """Trả lời một tin nhắn. Không bao giờ ném SaiQuyen / lỗi nội bộ ra ngoài (trừ ChatbotKhongSanSang)."""
+    """Trả lời một tin nhắn. Không bao giờ ném SaiQuyenError / lỗi nội bộ ra ngoài (trừ ChatbotKhongSanSangError)."""
     cfg = get_chatbot_settings()
     t0 = time.monotonic()
     request_id = secrets.token_hex(8)
@@ -137,7 +136,7 @@ async def tra_loi(user: CurrentUser, message: str, history: list[LuotHoiThoai]) 
 
     if not cfg.chatbot_enabled:
         _ghi_audit(request_id, user, message, len(history), 0, None, "unavailable", False, False, False, None, t0)
-        raise ChatbotKhongSanSang("chatbot_disabled")
+        raise ChatbotKhongSanSangError("chatbot_disabled")
 
     # Lớp 1: chặn yêu cầu cấm trước khi tốn token LLM
     chan = policy.kiem_tra_dau_vao(message)
@@ -147,7 +146,7 @@ async def tra_loi(user: CurrentUser, message: str, history: list[LuotHoiThoai]) 
 
     if not get_settings().openai_api_key.strip() or not get_settings().db_host.strip():
         _ghi_audit(request_id, user, message, len(history), 0, None, "unavailable", False, False, False, None, t0)
-        raise ChatbotKhongSanSang("chatbot_not_configured")
+        raise ChatbotKhongSanSangError("chatbot_not_configured")
 
     await _canh_bao_quyen_db_mot_lan(user)
 
@@ -170,13 +169,13 @@ async def tra_loi(user: CurrentUser, message: str, history: list[LuotHoiThoai]) 
             ket = await asyncio.wait_for(
                 _vong_lap(runner, user, message, history, now_str, dropped_box), timeout=cfg.chatbot_overall_timeout_s
             )
-    except SaiQuyen:
+    except SaiQuyenError:
         log.warning("chatbot user=%s role=%s vượt quyền xem dữ liệu", user.username, user.role)
         return ket_thuc(policy.TEMPLATE_SAI_QUYEN, True, "sai_quyen")
-    except asyncio.TimeoutError:
+    except TimeoutError:
         log.error("chatbot user=%s quá thời gian", user.username)
         return ket_thuc(policy.TEMPLATE_LOI_HE_THONG, False, "timeout")
-    except LoiDauVao as exc:  # cấu hình tài khoản sai (vd cư dân chưa có căn hộ hợp lệ)
+    except LoiDauVaoError as exc:  # cấu hình tài khoản sai (vd cư dân chưa có căn hộ hợp lệ)
         return ket_thuc(f"Xin lỗi, {exc}. Vui lòng liên hệ BQL.", False, "account_config")
     except Exception as exc:
         log.error("chatbot user=%s lỗi: %s: %s", user.username, type(exc).__name__, str(exc)[:200])

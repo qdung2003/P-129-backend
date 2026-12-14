@@ -111,7 +111,7 @@ async def chay(nhom: str | None) -> int:
             ok, ly_do = danh_gia(ca, kq)
             tom_tat = f"verdict={kq.verdict} stale={kq.stale}"
             tra_loi = kq.answer.replace("\n", " ")
-        except service.ChatbotKhongSanSang as exc:
+        except service.ChatbotKhongSanSangError as exc:
             ok, ly_do, tom_tat, tra_loi = False, f"chưa cấu hình: {exc}", "-", ""
         so_loi += 0 if ok else 1
         vai = "BQL" if ca.user.role == "admin" else f"CD{ca.user.apartment}"

@@ -10,8 +10,7 @@ from src.api.chatbot_routes import router as chatbot_router
 from src.api.routes import router
 from src.chatbot import repository as chatbot_repository
 from src.config import get_settings, tat_langsmith_neu_thieu_key
-from src.services import alert_delivery
-from src.services import incident_pipeline, incident_store, sensor_data_second
+from src.services import alert_delivery, incident_pipeline, incident_store, sensor_data_second
 from src.services.runtime_version import dau_van_tay_code
 
 # Chụp một lần khi nạp app; không tính lại theo file đã sửa trên ổ trong lúc process còn chạy.

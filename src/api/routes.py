@@ -341,12 +341,11 @@ async def dong_y_su_co(
 async def tu_choi_su_co(
     su_kien_id: int,
     nguoi_duyet: Annotated[str, Depends(require_bql)],
-    payload: RejectRequest | None = None,
+    payload: RejectRequest,
 ) -> DecisionResponse:
-    """BQL từ chối: ghi quyết định vào Supabase, không thực thi hành động."""
+    """BQL từ chối: bắt buộc lý do, ghi quyết định, không thực thi hành động."""
     try:
-        options = {"reason": payload.ly_do} if payload else {}
-        result = await incident_store.decide(su_kien_id, "reject", actor=nguoi_duyet, **options)
+        result = await incident_store.decide(su_kien_id, "reject", actor=nguoi_duyet, reason=payload.ly_do)
     except SupabaseStoreError as exc:
         raise _store_error(exc) from exc
     return DecisionResponse(**result)

@@ -13,9 +13,8 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from src.chatbot import audit
-from src.chatbot import repository as repo
-from src.chatbot.policy import LoiDauVao, SaiQuyen, phan_quyen_vi_tri
+from src.chatbot import audit, repository as repo
+from src.chatbot.policy import LoiDauVaoError, SaiQuyenError, phan_quyen_vi_tri
 from src.chatbot.repository import GIO_VN
 from src.chatbot.settings import get_chatbot_settings
 
@@ -35,7 +34,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "function": {
             "name": "get_latest_reading",
             "description": (
-                "Số đo MỚI NHẤT (nhiệt độ, khói, gas, mực nước) đang có trong cơ sở dữ liệu, kèm thời điểm ghi nhận. "
+                "Số đo MỚI NHẤT cùng nguồn với Tổng quan, ưu tiên RAM rồi mới đọc cơ sở dữ liệu nếu thiếu vị trí. "
+                "Kèm thời điểm; vị trí quá cũ không trả giá trị cảm biến. "
                 "Dùng cho câu hỏi 'hiện tại', 'bây giờ', 'mới nhất'."
             ),
             "parameters": {"type": "object", "properties": {"location": _THAM_SO_VI_TRI}, "required": []},
@@ -103,12 +103,12 @@ def _parse(raw: Any, ten: str) -> tuple[datetime, bool]:
     """-> (thời điểm có múi giờ, chỉ_có_ngày). Không có múi giờ = giờ Việt Nam."""
     s = str(raw or "").strip()
     if not s:
-        raise LoiDauVao(f"thiếu {ten}")
+        raise LoiDauVaoError(f"thiếu {ten}")
     chi_ngay = len(s) == 10
     try:
         d = datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
-        raise LoiDauVao(f"{ten} không đúng định dạng YYYY-MM-DD hoặc YYYY-MM-DD HH:MM") from None
+        raise LoiDauVaoError(f"{ten} không đúng định dạng YYYY-MM-DD hoặc YYYY-MM-DD HH:MM") from None
     if d.tzinfo is None:
         d = d.replace(tzinfo=GIO_VN)
     return d, chi_ngay
@@ -137,7 +137,7 @@ class ToolRunner:
         self.tool_calls_audit: list[dict[str, Any]] = []  # tên + tham số đã rút gọn, cho audit
         self.tool_outputs: list[str] = []  # JSON đã trả cho LLM: nguồn căn cứ để đối chiếu số liệu
         self.data_as_of: str | None = None  # bản ghi mới nhất mà công cụ đã trả (giờ VN)
-        self.latest_as_of: str | None = None  # chỉ từ get_latest_reading: dùng để cảnh báo dữ liệu cũ
+        self.latest_as_of: str | None = None  # thời điểm cũ nhất của get_latest_reading: không để căn mới che căn cũ
 
     def _ids(self, args: dict[str, Any]) -> list[int]:
         return phan_quyen_vi_tri(self.role, self.apartment, args.get("location"))
@@ -149,21 +149,35 @@ class ToolRunner:
     # ---- từng công cụ (đồng bộ; được chạy trong thread) ----
     def _latest(self, args: dict[str, Any]) -> dict[str, Any]:
         rows = repo.doc_moi_nhat(self._ids(args))
-        for r in rows:
-            self._ghi_nho_moi_nhat(r.get("ghi_nhan_luc"))
-            luc = r.get("ghi_nhan_luc")
-            if luc and (self.latest_as_of is None or luc > self.latest_as_of):
+        result = []
+        now = bay_gio()
+        max_age = timedelta(minutes=get_chatbot_settings().chatbot_stale_minutes)
+        for row in rows:
+            luc = row.get("ghi_nhan_luc")
+            self._ghi_nho_moi_nhat(luc)
+            if luc and (self.latest_as_of is None or luc < self.latest_as_of):
                 self.latest_as_of = luc
-        return {"ket_qua": rows}
+            if row.get("co_du_lieu"):
+                try:
+                    moment = datetime.strptime(luc or "", "%Y-%m-%d %H:%M:%S").replace(tzinfo=repo.GIO_VN)
+                    fresh = timedelta(0) <= now - moment <= max_age
+                except ValueError:
+                    fresh = False
+                if not fresh:
+                    # Không để LLM (hay grounding) dùng số cũ như số hiện tại, kể cả chỉ một căn bị cũ.
+                    row = {key: row[key] for key in ("vi_tri", "ten_vi_tri", "ghi_nhan_luc") if key in row}
+                    row.update(co_du_lieu=False, ghi_chu="Chưa có số đo đủ mới. Xem trang Tổng quan; không suy ra trạng thái hiện tại từ số đo cũ.")
+            result.append(row)
+        return {"ket_qua": result}
 
     def _recent(self, args: dict[str, Any]) -> dict[str, Any]:
         cfg = get_chatbot_settings()
         bucket = str(args.get("bucket") or "").strip().lower()
         if bucket not in repo.BUCKET_GIAY:
-            raise LoiDauVao(f"bucket phải là một trong {sorted(repo.BUCKET_GIAY)}")
+            raise LoiDauVaoError(f"bucket phải là một trong {sorted(repo.BUCKET_GIAY)}")
         ids = self._ids(args)
         if len(ids) > 1 and bucket != "summary":
-            raise LoiDauVao("cần chỉ định một vị trí (0-4) khi bucket khác 'summary'")
+            raise LoiDauVaoError("cần chỉ định một vị trí (0-4) khi bucket khác 'summary'")
 
         start, _ = _parse(args.get("start"), "start")
         if args.get("end"):
@@ -173,9 +187,9 @@ class ToolRunner:
         else:
             end = bay_gio()
         if end <= start:
-            raise LoiDauVao("end phải sau start")
+            raise LoiDauVaoError("end phải sau start")
         if end - start > timedelta(hours=cfg.chatbot_max_window_hours):
-            raise LoiDauVao(
+            raise LoiDauVaoError(
                 f"khoảng thời gian tối đa {cfg.chatbot_max_window_hours} giờ; "
                 "khoảng dài hơn hãy dùng get_history cho các ngày đã qua"
             )
@@ -192,15 +206,15 @@ class ToolRunner:
         cfg = get_chatbot_settings()
         bucket = str(args.get("bucket") or "").strip().lower()
         if bucket not in repo.BUCKET_PHUT:
-            raise LoiDauVao(f"bucket phải là một trong {sorted(repo.BUCKET_PHUT)}")
+            raise LoiDauVaoError(f"bucket phải là một trong {sorted(repo.BUCKET_PHUT)}")
         ids = self._ids(args)
         if len(ids) > 1 and bucket != "summary":
-            raise LoiDauVao("cần chỉ định một vị trí (0-4) khi bucket khác 'summary'")
+            raise LoiDauVaoError("cần chỉ định một vị trí (0-4) khi bucket khác 'summary'")
         d1, d2 = _ngay(args.get("start_date"), "start_date"), _ngay(args.get("end_date"), "end_date")
         if d2 < d1:
-            raise LoiDauVao("end_date phải từ start_date trở đi")
+            raise LoiDauVaoError("end_date phải từ start_date trở đi")
         if (d2 - d1).days + 1 > cfg.chatbot_max_history_days:
-            raise LoiDauVao(f"khoảng tối đa {cfg.chatbot_max_history_days} ngày")
+            raise LoiDauVaoError(f"khoảng tối đa {cfg.chatbot_max_history_days} ngày")
         ket_qua = [repo.doc_khoang_phut(i, d1, d2, bucket, cfg.chatbot_row_limit) for i in ids]
         return {"khoang": {"tu_ngay": d1.isoformat(), "den_ngay": d2.isoformat()}, "ket_qua": ket_qua}
 
@@ -220,8 +234,8 @@ class ToolRunner:
     async def run(self, name: str, args: dict[str, Any]) -> str:
         """Chạy một công cụ, trả JSON cho LLM.
 
-        SaiQuyen KHÔNG bị bắt ở đây: nó nổi lên cho service để trả mẫu từ chối cố định.
-        LoiDauVao -> JSON {"loi": ...} để LLM hỏi lại người dùng. Lỗi DB -> JSON lỗi chung (không lộ chi tiết).
+        SaiQuyenError KHÔNG bị bắt ở đây: nó nổi lên cho service để trả mẫu từ chối cố định.
+        LoiDauVaoError -> JSON {"loi": ...} để LLM hỏi lại người dùng. Lỗi DB -> JSON lỗi chung (không lộ chi tiết).
         """
         ham = self._HAM.get(name)
         if ham is None:
@@ -230,9 +244,9 @@ class ToolRunner:
         self.tool_calls_audit.append({"tool": name, **audit.rut_gon_tham_so(args if isinstance(args, dict) else {})})
         try:
             ket_qua = await asyncio.to_thread(getattr(self, ham), args if isinstance(args, dict) else {})
-        except SaiQuyen:
+        except SaiQuyenError:
             raise  # service trả mẫu từ chối cố định; tuyệt đối không để rơi vào except Exception bên dưới
-        except LoiDauVao as exc:
+        except LoiDauVaoError as exc:
             noi_dung = _json({"loi": str(exc)})
             self.tool_outputs.append(noi_dung)
             return noi_dung

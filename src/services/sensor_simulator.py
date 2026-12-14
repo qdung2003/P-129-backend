@@ -9,9 +9,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from collections.abc import Callable
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -54,7 +54,16 @@ def toc_do_theo_muc(muc: str) -> tuple[float, ...]:
     rates = []
     for cot, nen, dinh in zip(COT_CAM_BIEN.values(), NEN, dinh_theo_muc(muc), strict=True):
         nguong = [hieu / ((dong.giay - 3) / 2) for dong, hieu in zip(BANG_T2[cot], nguong_hieu_speed(cot), strict=True)]
-        rates.append(min(nguong[index] * 1.1, (dinh - nen) / thoi_gian_tang))
+        # s = T1 + T2/2: khi T1 đã đạt mức đích, T2 >= 2 sẽ đẩy mức gộp lên thêm.
+        # Giữ tốc độ dưới mọi dòng T2 từ Trung bình trở lên (có biên an toàn 10%).
+        if index < 3:
+            rate = 0.9 * min(nguong[1:])
+            if muc == "cao" and cot == "khoi_ppm":
+                # Khói cần đi từ 6 tới 200 ppm; tăng nhanh trước rồi giảm tốc trước ngưỡng Cao.
+                rate = 0.9 * nguong[3]
+        else:
+            rate = min(nguong[index] * 1.1, (dinh - nen) / thoi_gian_tang)
+        rates.append(rate)
     return tuple(rates)
 
 
@@ -73,10 +82,17 @@ def gioi_han_do() -> tuple[float, ...]:
 
 def so_do_theo_thoi_gian(elapsed: float, *, muc: str = "thap") -> tuple[str, float, float, float, float]:
     elapsed = max(0.0, elapsed)
-    gia_tri = [
-        round(min(tran, nen + rate * elapsed), 6)
-        for nen, rate, tran in zip(NEN, TOC_DO[muc], dinh_theo_muc(muc), strict=True)
-    ]
+    gia_tri = []
+    for cot, nen, rate, tran in zip(COT_CAM_BIEN.values(), NEN, TOC_DO[muc], dinh_theo_muc(muc), strict=True):
+        tang = rate * elapsed
+        if muc == "cao" and cot == "khoi_ppm":
+            cham = TOC_DO["trung_binh"][1]  # tốc độ khói chỉ cho T2 tối đa mức Thấp
+            cua_so = max(dong.giay + 3 for dong in BANG_T2[cot][1:])
+            bat_dau_cham = BANG_T1[cot][2].nguong - cham * cua_so
+            giay_chuyen = (bat_dau_cham - nen) / rate
+            # Trước khi chạm 200 ppm, mọi cửa sổ T2 >= 2 đã nằm trọn trong đoạn tăng chậm.
+            tang = rate * min(elapsed, giay_chuyen) + cham * max(0.0, elapsed - giay_chuyen)
+        gia_tri.append(round(min(tran, nen + tang), 6))
     phase = "BINH THUONG" if elapsed == 0 else f"TOC DO {muc.upper()}"
     return phase, *gia_tri
 

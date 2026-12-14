@@ -93,7 +93,7 @@ async def assistant_chat(
 
     try:
         kq = await service.tra_loi(user, message, [service.LuotHoiThoai(t.role, t.content) for t in body.history])
-    except service.ChatbotKhongSanSang as exc:
+    except service.ChatbotKhongSanSangError as exc:
         raise HTTPException(503, detail="chatbot_unavailable") from exc
     return AssistantChatResponse(
         answer=kq.answer, refused=kq.refused, data_as_of=kq.data_as_of, request_id=kq.request_id, stale=kq.stale

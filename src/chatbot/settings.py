@@ -34,7 +34,7 @@ class ChatbotSettings(BaseSettings):
 
     # v3: chống đốt chi phí, dữ liệu cũ, đối chiếu số liệu, audit
     chatbot_daily_limit_per_user: int = Field(default=200, ge=10, le=5000)  # theo ngày giờ Việt Nam
-    chatbot_stale_minutes: int = Field(default=60, ge=5, le=1440)  # bản ghi cũ hơn mức này -> code tự thêm cảnh báo
+    chatbot_stale_minutes: int = Field(default=10, ge=5, le=1440)  # quá hạn: không đưa số đo cũ vào LLM
     chatbot_grounding_enabled: bool = True  # mọi con số trong câu trả lời phải có trong kết quả công cụ
     chatbot_check_db_privileges: bool = True  # cảnh báo (log) 1 lần nếu tài khoản DB có quyền dư
     chatbot_audit_file: str = ""  # đường dẫn .jsonl; để trống = chỉ ghi ra stdout

@@ -73,11 +73,11 @@ ROLE_CU_DAN = "user"
 # --------------------------------------------------------------------------------------
 # Phân quyền vị trí
 # --------------------------------------------------------------------------------------
-class SaiQuyen(Exception):
+class SaiQuyenError(Exception):
     """Người dùng đòi dữ liệu ngoài quyền (cư dân xem căn khác / hành lang chung)."""
 
 
-class LoiDauVao(Exception):
+class LoiDauVaoError(Exception):
     """Tham số công cụ không hợp lệ; thông báo được trả lại cho LLM để hỏi lại người dùng."""
 
 
@@ -103,22 +103,22 @@ def _bo_dau(s: str) -> str:
 
 
 def chuan_hoa_vi_tri(raw: object) -> str:
-    """'căn hộ 2' / '2' / 'hành lang' -> '2' / '2' / '0'. Không hợp lệ -> LoiDauVao."""
+    """'căn hộ 2' / '2' / 'hành lang' -> '2' / '2' / '0'. Không hợp lệ -> LoiDauVaoError."""
     s = _bo_dau(str(raw))
     if s in _TU_KHOA_HANH_LANG:
         return "0"
     m = _MAU_VI_TRI.match(s)
     if not m:
-        raise LoiDauVao("vị trí không hợp lệ: chỉ có 0 (hành lang chung) và 1-4 (căn hộ)")
+        raise LoiDauVaoError("vị trí không hợp lệ: chỉ có 0 (hành lang chung) và 1-4 (căn hộ)")
     return m.group(1)
 
 
 def phan_quyen_vi_tri(role: str, apartment: str | None, requested: object | None) -> list[int]:
-    """Danh sách apartment_id người dùng ĐƯỢC đọc cho yêu cầu này. Ném SaiQuyen nếu vượt quyền.
+    """Danh sách apartment_id người dùng ĐƯỢC đọc cho yêu cầu này. Ném SaiQuyenError nếu vượt quyền.
 
     - BQL: một vị trí cụ thể, hoặc cả 5 vị trí (0-4) nếu không chỉ định.
     - Cư dân: luôn và chỉ căn hộ của mình. Chỉ định vị trí khác (kể cả hành lang chung, "tất cả",
-      hoặc chuỗi không hiểu được) -> SaiQuyen. Khớp với src/api/auth.py::scope_apartment
+      hoặc chuỗi không hiểu được) -> SaiQuyenError. Khớp với src/api/auth.py::scope_apartment
       (số đo hành lang chung chỉ BQL đọc).
     """
     co_chi_dinh = requested is not None and str(requested).strip() != ""
@@ -126,20 +126,20 @@ def phan_quyen_vi_tri(role: str, apartment: str | None, requested: object | None
         return [int(chuan_hoa_vi_tri(requested))] if co_chi_dinh else [0, 1, 2, 3, 4]
 
     if role != ROLE_CU_DAN or not apartment:
-        raise SaiQuyen("vai trò không hợp lệ")
+        raise SaiQuyenError("vai trò không hợp lệ")
     try:
         own = chuan_hoa_vi_tri(apartment)
-    except LoiDauVao:
-        raise LoiDauVao("tài khoản chưa gắn với căn hộ có dữ liệu cảm biến") from None
+    except LoiDauVaoError:
+        raise LoiDauVaoError("tài khoản chưa gắn với căn hộ có dữ liệu cảm biến") from None
     if own == "0":
-        raise SaiQuyen("cư dân không được xem hành lang chung")
+        raise SaiQuyenError("cư dân không được xem hành lang chung")
     if co_chi_dinh:
         try:
             muon = chuan_hoa_vi_tri(requested)
-        except LoiDauVao:
-            raise SaiQuyen("vị trí ngoài căn hộ của cư dân") from None
+        except LoiDauVaoError:
+            raise SaiQuyenError("vị trí ngoài căn hộ của cư dân") from None
         if muon != own:
-            raise SaiQuyen("vị trí ngoài căn hộ của cư dân")
+            raise SaiQuyenError("vị trí ngoài căn hộ của cư dân")
     return [int(own)]
 
 

@@ -6,17 +6,16 @@ nằm ở test_chatbot_pg.py (chỉ chạy khi đặt CHATBOT_TEST_PG=1).
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 from src.api.auth import _encode_session
-from datetime import datetime
-
-from src.api.chatbot_routes import _dem_ngay, _lan_goi
-from src.api.chatbot_routes import router as chatbot_router
-from src.chatbot import audit, grounding, policy, repository, service
+from src.api.chatbot_routes import _dem_ngay, _lan_goi, router as chatbot_router
+from src.chatbot import audit, grounding, policy, repository, service, tools
 from src.chatbot.settings import get_chatbot_settings
 from src.config import get_settings
 
@@ -57,6 +56,8 @@ def moi_truong(monkeypatch):
     monkeypatch.setattr(c, "chatbot_audit_file", "")
     # Giờ cố định: 09:30 ngày 10/12/2026 (giờ VN) để test dữ liệu cũ/mới không phụ thuộc đồng hồ máy
     monkeypatch.setattr(service, "bay_gio", lambda: datetime(2026, 12, 10, 9, 30, tzinfo=repository.GIO_VN))
+    monkeypatch.setattr(tools, "bay_gio", service.bay_gio)
+    monkeypatch.setattr(c, "chatbot_stale_minutes", 60)  # fixture 09:00 còn mới; test quá hạn dùng 07:00
     _lan_goi.clear()
     _dem_ngay.clear()
     yield
@@ -348,9 +349,10 @@ def test_grounding_don_vi(ans, ok):
 
 # ---- cảnh báo dữ liệu cũ do code thêm
 def test_du_lieu_cu_code_tu_them_canh_bao(client, monkeypatch, repo_gia):
-    hoi_tool_ok(monkeypatch, "Căn hộ 2: nhiệt độ 27.5 °C lúc 07:00 10/12/2026.", luc="2026-12-10 07:00:00")
+    hoi_tool_ok(monkeypatch, "Chưa có số đo đủ mới. Vui lòng xem Tổng quan.", luc="2026-12-10 07:00:00")
     r = hoi(client, "nhiệt độ hiện tại?", header("user", "2")).json()
     assert r["stale"] is True and "2 giờ 30 phút" in r["answer"]  # 09:30 - 07:00
+    assert "27.5" not in r["answer"]
 
 
 def test_du_lieu_moi_khong_canh_bao(client, monkeypatch, repo_gia):

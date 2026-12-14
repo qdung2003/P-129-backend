@@ -15,7 +15,7 @@ Giới hạn đã biết: không phát hiện được nhãn gắn sai (vd nói 
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from collections.abc import Iterable
 
 _SO = re.compile(r"(?<![\w.,])(\d+(?:[.,]\d+)*)")
 _HANG_SO = {20.0, 24.0, 40.0, 48.0, 60.0, 62.0, 72.0, 114.0}

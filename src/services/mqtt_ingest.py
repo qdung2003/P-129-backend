@@ -13,9 +13,9 @@ Chức năng chính:
 4. Phát hiện mất kết nối cảm biến (đầu dò None, heartbeat timeout, cờ offline).
 5. Kiểm tra tính hợp lý vật lý (phát hiện hỏng hóc phần cứng/chập mạch) và thời điểm bản tin
    (quá cũ, hoặc sớm hơn đồng hồ backend quá LECH_TUONG_LAI_TOI_DA_GIAY do lệch đồng hồ thiết bị).
-   Đầu dò mất hoặc ngoài giới hạn vật lý chỉ bỏ riêng đầu dò đó (= None, không thay bằng 0): các đầu
-   dò còn lại hợp lệ vẫn được lưu và đưa vào phát hiện. Không còn đầu dò hợp lệ nào, giá trị không
-   phải số, thời điểm sai hoặc vị trí ngoài 0-4 → bỏ cả bản tin.
+   Đầu dò mất, dưới dải hoặc không hữu hạn chỉ bỏ riêng đầu dò đó (= None, không thay bằng 0).
+   Số hữu hạn vượt dải trên giữ nguyên để không bỏ sót nguy hiểm, kèm cờ nghi lỗi phần cứng.
+   Không còn đầu dò hợp lệ nào, giá trị không phải số, thời điểm sai hoặc vị trí ngoài 0-4 → bỏ cả bản tin.
 6. Đóng gói thành `DuLieuCamBien` chuẩn cho Pipeline Bước 2.
 """
 
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -57,7 +58,7 @@ class KetQuaTiepNhanMQTT(BaseModel):
     sensor_row: dict[str, Any] | None = None
     du_lieu_cam_bien: DuLieuCamBien | None = None
     # Số đo để lưu sensor_data_second (timestamp, can_ho, 4 cột cảm biến). Thành công: = sensor_row.
-    # Đầu dò mất / ngoài giới hạn vật lý: cột đó = None, phần còn lại vẫn lưu và đưa vào phát hiện.
+    # Đầu dò mất / dưới dải / không hữu hạn = None; vượt dải trên hữu hạn vẫn lưu nguyên giá trị.
     so_do_luu: dict[str, Any] | None = None
     chi_tiet_loi: dict[str, Any] = Field(default_factory=dict)
 
@@ -278,8 +279,8 @@ def tiep_nhan_tin_nhan_mqtt(
             chi_tiet_loi={"can_ho": can_ho[:32], "vi_tri_hop_le": list(VI_TRI_HOP_LE)},
         )
 
-    # Lỗi một đầu dò (mất, hoặc ngoài giới hạn vật lý) chỉ bỏ riêng đầu dò đó (= None, không thay
-    # bằng 0): không được chặn xét nguy hiểm từ các đầu dò còn lại hợp lệ.
+    # Đầu dò mất, dưới dải hoặc không hữu hạn chỉ bỏ riêng (= None, không thay bằng 0).
+    # Vượt dải trên hữu hạn vẫn xét nguy hiểm với số thật và cờ nghi lỗi phần cứng.
 
     # 6. Đầu dò mất kết nối: giá trị None/null hoặc thiếu trường
     dau_do_mat = [cot for cot in CAC_COT_CAM_BIEN if data.get(cot) is None]
@@ -299,13 +300,18 @@ def tiep_nhan_tin_nhan_mqtt(
                 chi_tiet_loi={"cot": cot, "gia_tri": data[cot]},
             )
 
-    # 8. Giới hạn vật lý (chập mạch, đứt dây): bỏ riêng đầu dò đó, như đầu dò mất
+    # 8. Vượt dải trên vẫn có thể là nguy hiểm thật: giữ số hữu hạn để phát hiện và lưu bằng chứng.
+    # Chỉ bỏ đầu dò dưới dải hoặc NaN/Infinity; mọi vượt dải đều giữ cờ nghi lỗi phần cứng.
+    gioi_han = _gioi_han_vat_ly()
     ngoai_le = {
         cot: {"gia_tri": data[cot], "gioi_han": (gt_min, gt_max)}
-        for cot, (gt_min, gt_max) in _gioi_han_vat_ly().items()
+        for cot, (gt_min, gt_max) in gioi_han.items()
         if cot not in dau_do_mat and not gt_min <= data[cot] <= gt_max
     }
-    dau_do_loi = [cot for cot in CAC_COT_CAM_BIEN if cot in dau_do_mat or cot in ngoai_le]
+    dau_do_loi = [
+        cot for cot in CAC_COT_CAM_BIEN
+        if cot in dau_do_mat or (cot in ngoai_le and (not math.isfinite(data[cot]) or data[cot] < gioi_han[cot][0]))
+    ]
     thong_bao_loi: list[str] = []
     if dau_do_mat:
         thong_bao_loi.append(f"Phát hiện mất kết nối đầu dò cảm biến: {', '.join(dau_do_mat)}")
@@ -320,7 +326,7 @@ def tiep_nhan_tin_nhan_mqtt(
     else:
         trang_thai = TrangThaiKetNoi.BINH_THUONG
     # dau_do_loi: mọi đầu dò bị bỏ; thêm chi tiết giá trị/giới hạn của từng đầu dò ngoài giới hạn.
-    chi_tiet_loi = {"dau_do_loi": dau_do_loi, "can_ho": can_ho, **ngoai_le} if dau_do_loi else {}
+    chi_tiet_loi = {"dau_do_loi": dau_do_loi, "can_ho": can_ho, **ngoai_le} if dau_do_loi or ngoai_le else {}
 
     if len(dau_do_loi) == len(CAC_COT_CAM_BIEN):
         return KetQuaTiepNhanMQTT(
