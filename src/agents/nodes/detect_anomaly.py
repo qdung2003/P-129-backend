@@ -143,9 +143,10 @@ async def node_fusion(state: SensorState) -> dict:
         KetQuaIsolationForest(**state["ket_qua_isolation_forest"]),
     )
     log.info(
-        "Vị trí %s | Mức: %s | Phần trăm lạ: %s",
+        "Vị trí %s | Mức: %s | Điểm độ lạ: %s (%s)",
         ket_qua_buoc2.can_ho,
         ket_qua_buoc2.muc_cuoi.name,
-        ket_qua_buoc2.ket_qua_isolation_forest.phan_tram_la,
+        ket_qua_buoc2.ket_qua_isolation_forest.diem_do_la,
+        ket_qua_buoc2.ket_qua_isolation_forest.nhan_do_la,
     )
     return {"ket_qua_buoc2": ket_qua_buoc2.model_dump()}

@@ -39,7 +39,17 @@ PHIEN_BAN_MODEL = 2
 GIO_VN = timedelta(hours=7)  # Asia/Ho_Chi_Minh, không có giờ mùa hè
 # Độ lệch tối thiểu của số đo trong 1 phút (phút có độ lệch 0 hoặc chỉ 1 số đo)
 DO_LECH_SAN = {"nhiet_do_C": 0.05, "khoi_ppm": 0.1, "gas_pct_lel": 0.05, "muc_nuoc_cm": 0.02}
-NGUONG_LA_PHAN_TRAM = 99.0  # la_bat_thuong khi lạ hơn 99% các phút đã học
+NGUONG_LA_PHAN_TRAM = 99.0  # la_bat_thuong khi tổ hợp IF lạ hơn 99% các phút đã học
+# Thang điểm 0–100 (không phải muc_rule 0–4): rất lạ ≥99, lạ ≥95, hơi lạ ≥80.
+NGUONG_DIEM_RAT_LA = 99.0
+NGUONG_DIEM_LA = 95.0
+NGUONG_DIEM_HOI_LA = 80.0
+TEN_NHAN_DO_LA = {
+    "binh_thuong": "bình thường",
+    "hoi_la": "hơi lạ",
+    "la": "lạ",
+    "rat_la": "rất lạ",
+}
 
 settings = get_settings()
 
@@ -57,6 +67,22 @@ def ma_tran_dac_trung(gia_tri: np.ndarray, gio: np.ndarray) -> np.ndarray:
     gần 0 giờ. Dùng chung cho huấn luyện và dự đoán."""
     goc = 2 * math.pi * np.asarray(gio, dtype=float) / 24
     return np.column_stack([np.asarray(gia_tri, dtype=float), np.sin(goc), np.cos(goc)])
+
+
+def tinh_diem_do_la(phan_tram_la: float, phan_vi_cam_bien: dict[str, float]) -> float:
+    """Điểm 0–100: max(tổ hợp IF, lệch mạnh nhất của một kênh so với giữa dải hồ sơ giờ)."""
+    lech_kenh = max((abs(p - 50.0) * 2.0 for p in phan_vi_cam_bien.values()), default=0.0)
+    return round(min(100.0, max(float(phan_tram_la), lech_kenh)), 1)
+
+
+def gan_nhan_do_la(diem: float) -> str:
+    if diem >= NGUONG_DIEM_RAT_LA:
+        return "rat_la"
+    if diem >= NGUONG_DIEM_LA:
+        return "la"
+    if diem >= NGUONG_DIEM_HOI_LA:
+        return "hoi_la"
+    return "binh_thuong"
 
 
 def phan_vi(gia_tri: float, ho_so: np.ndarray, do_lech_san: float) -> float:
@@ -79,10 +105,13 @@ def mo_ta_do_la(kq: KetQuaIsolationForest) -> str | None:
         elif p <= 5:
             phan.append(f"{TEN_CAM_BIEN[cot]} thấp hơn {100 - p:.1f}% số đo")
     tung_cam_bien = "; ".join(phan) if phan else "từng cảm biến nằm trong khoảng thường gặp"
-    return (
+    cau = (
         f"So với {kq.so_ngay_ho_so:g} ngày đã học của vị trí {kq.can_ho} lúc {kq.gio} giờ: "
         f"{tung_cam_bien}. Tổ hợp 4 cảm biến lạ hơn {kq.phan_tram_la:.1f}% các phút đã học."
     )
+    if kq.diem_do_la is not None and kq.nhan_do_la:
+        cau += f" Điểm độ lạ {kq.diem_do_la:g}/100 ({TEN_NHAN_DO_LA[kq.nhan_do_la]})."
+    return cau
 
 
 # Phần đầu câu của mo_ta_do_la, chứa mã vị trí và giờ. Đổi định dạng câu ở trên thì sửa cả mẫu này.
@@ -166,7 +195,9 @@ class QuanLyModel:
         gia_tri = [trung_binh[c] if trung_binh else getattr(row, c) for c in CAC_COT_CAM_BIEN]
         diem = float(goi["model"].decision_function(ma_tran_dac_trung([gia_tri], [gio]))[0])
         diem_hoc = goi["diem_huan_luyen"]
-        phan_tram_la = 100.0 * (len(diem_hoc) - np.searchsorted(diem_hoc, diem, side="right")) / len(diem_hoc)
+        phan_tram_la = round(
+            100.0 * (len(diem_hoc) - np.searchsorted(diem_hoc, diem, side="right")) / len(diem_hoc), 1
+        )
 
         phan_vi_cam_bien = {}
         for cot in CAC_COT_CAM_BIEN:
@@ -174,12 +205,15 @@ class QuanLyModel:
             if ho_so is not None and len(ho_so):
                 phan_vi_cam_bien[cot] = round(phan_vi(getattr(row, cot), ho_so, DO_LECH_SAN[cot]), 1)
 
+        diem_thang = tinh_diem_do_la(phan_tram_la, phan_vi_cam_bien)
         return KetQuaIsolationForest(
             co_baseline=True,
             la_bat_thuong=phan_tram_la >= NGUONG_LA_PHAN_TRAM,
             anomaly_score=diem,
-            phan_tram_la=round(phan_tram_la, 1),
+            phan_tram_la=phan_tram_la,
             phan_vi_cam_bien=phan_vi_cam_bien,
+            diem_do_la=diem_thang,
+            nhan_do_la=gan_nhan_do_la(diem_thang),
             gio=int(gio),
             so_ngay_ho_so=round(float(goi["so_ngay_ho_so"]), 1),
             can_ho=row.can_ho,

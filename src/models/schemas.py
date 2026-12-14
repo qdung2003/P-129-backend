@@ -86,13 +86,17 @@ class KetQuaIsolationForest(BaseModel):
       4 cảm biến và giờ trong ngày (Isolation Forest).
     - phan_vi_cam_bien: cột -> giá trị hiện tại cao hơn bao nhiêu % số đo cùng giờ trong
       các ngày đã học (0 = thấp hơn mọi số đo, 100 = cao hơn mọi số đo).
+    - diem_do_la: 0–100, max(phan_tram_la, lệch percentile từng kênh). None nếu chưa có hồ sơ.
+    - nhan_do_la: binh_thuong | hoi_la | la | rat_la theo diem; không map sang muc_rule.
     """
 
     co_baseline: bool
-    la_bat_thuong: bool | None = None  # phan_tram_la >= 99
+    la_bat_thuong: bool | None = None  # phan_tram_la >= 99 (tổ hợp IF, không phải diem_do_la)
     anomaly_score: float | None = None
     phan_tram_la: float | None = None
     phan_vi_cam_bien: dict[str, float] = Field(default_factory=dict)
+    diem_do_la: float | None = None
+    nhan_do_la: str | None = None
     gio: int | None = None  # giờ Việt Nam của số đo
     so_ngay_ho_so: float | None = None
     can_ho: str = ""
