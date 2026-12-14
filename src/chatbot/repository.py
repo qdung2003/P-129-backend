@@ -31,7 +31,6 @@ from sqlalchemy.engine import URL, Connection, Engine
 
 from src.chatbot.settings import get_chatbot_settings
 from src.config import get_settings
-from src.services import so_do_gan_nhat
 
 GIO_VN = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -227,29 +226,24 @@ def _sql_theo_moc_giay(unit: str) -> str:
 
 
 def doc_moi_nhat(ids: list[int]) -> list[dict[str, Any]]:
-    """Cùng nguồn trực tiếp với Tổng quan; chỉ vị trí thiếu trong RAM mới đọc bảng theo giây."""
-    live = {row["can_ho"]: row for row in so_do_gan_nhat.moi_nhat(None, 5)}
-    ket_qua: dict[int, dict[str, Any]] = {}
-    for i in ids:
-        if row := live.get(str(i)):
-            ket_qua[i] = {
-                "vi_tri": str(i), "ten_vi_tri": _ten_vi_tri(i), "co_du_lieu": True,
-                "ghi_nhan_luc": _gio_vn(datetime.fromisoformat(row["thoi_gian"].replace("Z", "+00:00"))),
-                "nhiet_do_C": _so(row["nhiet_do"]), "khoi_ppm": _so(row["khoi"]),
-                "gas_pct_LEL": _so(row["gas"]), "muc_nuoc_cm": _so(row["nuoc"]),
+    """Bản tin mới nhất của từng vị trí trong bảng theo giây (không đọc RAM)."""
+    ket_qua: list[dict[str, Any]] = []
+    with _phien_chi_doc() as conn:
+        for i in ids:
+            rows = _chay(conn, _SQL_MOI_NHAT, id=i)
+            if not rows:
+                ket_qua.append({"vi_tri": str(i), "ten_vi_tri": _ten_vi_tri(i), "co_du_lieu": False})
+                continue
+            r = rows[0]
+            item: dict[str, Any] = {
+                "vi_tri": str(i),
+                "ten_vi_tri": _ten_vi_tri(i),
+                "co_du_lieu": True,
+                "ghi_nhan_luc": _gio_vn(r["created_at"]),
             }
-    missing = [i for i in ids if i not in ket_qua]
-    if missing:
-        with _phien_chi_doc() as conn:
-            for i in missing:
-                rows = _chay(conn, _SQL_MOI_NHAT, id=i)
-                item: dict[str, Any] = {"vi_tri": str(i), "ten_vi_tri": _ten_vi_tri(i), "co_du_lieu": bool(rows)}
-                if rows:
-                    r = rows[0]
-                    item["ghi_nhan_luc"] = _gio_vn(r["created_at"])
-                    item.update({key: _so(r[col]) for key, col in CAM_BIEN})
-                ket_qua[i] = item
-    return [ket_qua[i] for i in ids]
+            item.update({key: _so(r[col]) for key, col in CAM_BIEN})
+            ket_qua.append(item)
+    return ket_qua
 
 
 def doc_pham_vi(ids: list[int]) -> list[dict[str, Any]]:

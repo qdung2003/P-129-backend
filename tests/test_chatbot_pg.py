@@ -19,7 +19,9 @@ from sqlalchemy import text
 pytestmark = pytest.mark.skipif(os.getenv("CHATBOT_TEST_PG") != "1", reason="cần CHATBOT_TEST_PG=1 và DB thử nghiệm")
 
 from src.api.auth import CurrentUser  # noqa: E402
-from src.chatbot import policy, repository, service  # noqa: E402
+from src.chatbot import live, policy, repository, service  # noqa: E402
+from src.models.schemas import DuLieuCamBien  # noqa: E402
+from src.services import so_do_gan_nhat  # noqa: E402
 from src.chatbot.settings import get_chatbot_settings  # noqa: E402
 from src.config import get_settings  # noqa: E402
 
@@ -51,8 +53,10 @@ def cau_hinh(monkeypatch):
     monkeypatch.setattr(c, "chatbot_check_db_privileges", False)
     monkeypatch.setattr(c, "chatbot_stale_minutes", 10**7)  # dữ liệu mẫu cố định ngày 10/12/2026: tắt cảnh báo dữ liệu cũ
     monkeypatch.setattr(c, "chatbot_audit_file", "")
+    so_do_gan_nhat.xoa_het()
     repository.dong_ket_noi()
     yield
+    so_do_gan_nhat.xoa_het()
     repository.dong_ket_noi()
 
 
@@ -135,3 +139,24 @@ def test_kiem_tra_quyen_tai_khoan_db():
         assert sorted(kq["doc_duoc"]) == sorted(repository.ALLOWED_TABLES) and kq["ghi_duoc"] == []
     else:  # đang dùng tài khoản chủ (postgres): phải bị cảnh báo là quyền dư
         assert kq["dat_chuan"] is False and kq["doc_thua"] or kq["ghi_duoc"]
+
+
+def test_dong_bo_voi_tong_quan_tren_db_that():
+    # RAM trống (vd backend vừa khởi động): đọc bản ghi đã lưu trong DB thật, giống Tổng quan
+    r = {x["vi_tri"]: x for x in live.doc_moi_nhat_dong_bo([1, 2])}
+    assert r["1"]["nguon"] == "da_luu" and r["1"]["ghi_nhan_luc"] == "2026-12-10 09:00:00"
+    # có số đo trực tiếp trong RAM: thắng bản ghi DB, và không phải đọc DB cho vị trí đó
+    so_do_gan_nhat.them(DuLieuCamBien(timestamp="2026-12-10T05:30:00+00:00", can_ho="1",
+                                      nhiet_do_C=28.0, khoi_ppm=3.0, gas_pct_lel=0.2, muc_nuoc_cm=0.0))
+    r = {x["vi_tri"]: x for x in live.doc_moi_nhat_dong_bo([1, 2])}
+    assert r["1"]["nguon"] == "truc_tiep" and r["1"]["nhiet_do_C"] == 28.0 and r["1"]["ghi_nhan_luc"] == "2026-12-10 12:30:00"
+    assert r["2"]["nguon"] == "da_luu"  # vị trí chưa có trong RAM vẫn lấy từ DB
+
+
+@pytest.mark.asyncio
+async def test_cu_dan_thay_so_truc_tiep_cua_can_minh(monkeypatch):
+    so_do_gan_nhat.them(DuLieuCamBien(timestamp="2026-12-10T05:30:00+00:00", can_ho="2",
+                                      nhiet_do_C=28.0, khoi_ppm=3.0, gas_pct_lel=0.2, muc_nuoc_cm=0.0))
+    r = await chay(monkeypatch, CU_DAN_2, "nhiệt độ bây giờ?", goi("get_latest_reading", {}),
+                   lambda m: AIMessage(content=f"{lay_tool_json(m)['ket_qua'][0]['nhiet_do_C']}"))
+    assert r.answer == "28.0" and r.data_as_of == "2026-12-10 12:30:00"

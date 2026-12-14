@@ -17,6 +17,8 @@ from src.api.auth import _encode_session
 from src.api.chatbot_routes import _dem_ngay, _lan_goi, router as chatbot_router
 from src.chatbot import audit, grounding, policy, repository, service, tools
 from src.chatbot.settings import get_chatbot_settings
+from src.models.schemas import DuLieuCamBien
+from src.services import incident_store, so_do_gan_nhat
 from src.config import get_settings
 
 KEY = "test-signing-key-0123456789"
@@ -60,9 +62,11 @@ def moi_truong(monkeypatch):
     monkeypatch.setattr(c, "chatbot_stale_minutes", 60)  # fixture 09:00 còn mới; test quá hạn dùng 07:00
     _lan_goi.clear()
     _dem_ngay.clear()
+    so_do_gan_nhat.xoa_het()
     yield
     _lan_goi.clear()
     _dem_ngay.clear()
+    so_do_gan_nhat.xoa_het()
 
 
 @pytest.fixture()
@@ -409,3 +413,209 @@ def test_gioi_han_theo_ngay(client, monkeypatch):
     r = hoi(client, "ba", header())
     assert r.status_code == 429 and r.json()["detail"] == "chatbot_daily_limit"
     assert hoi(client, "khác", header(username="nguoi_khac")).status_code == 200
+
+
+# ============================================================================ v4: đồng bộ với Tổng quan
+import asyncio
+import json as _json
+
+from src.chatbot import live
+
+
+def them_ram(vi_tri, utc="2026-12-10T02:25:00+00:00", nhiet=28.0, khoi=3.0, gas=0.2, nuoc=0.0):
+    """Đưa 1 số đo vào RAM đúng đường Dashboard dùng (so_do_gan_nhat.them). 02:25 UTC = 09:25 giờ VN."""
+    so_do_gan_nhat.them(DuLieuCamBien(timestamp=utc, can_ho=str(vi_tri), nhiet_do_C=nhiet, khoi_ppm=khoi,
+                                      gas_pct_lel=gas, muc_nuoc_cm=nuoc))
+
+
+def db_cu(monkeypatch, luc="2026-12-09 22:55:00", nhiet=24.1):
+    """DB giả chỉ có bản ghi cũ (22:55 hôm trước). Trả danh sách ids đã được hỏi."""
+    da_hoi = []
+
+    def moi_nhat(ids):
+        da_hoi.append(list(ids))
+        return [{"vi_tri": str(i), "ten_vi_tri": f"căn hộ {i}", "co_du_lieu": True, "ghi_nhan_luc": luc,
+                 "nhiet_do_C": nhiet, "khoi_ppm": 1.0, "gas_pct_LEL": 0.1, "muc_nuoc_cm": 0.0} for i in ids]
+    monkeypatch.setattr(repository, "doc_moi_nhat", moi_nhat)
+    return da_hoi
+
+
+def test_dong_bo_giong_het_tong_quan(moi_truong):
+    """Số chatbot trả == số Tổng quan lấy từ incident_store.latest_telemetry (cùng RAM), mọi vị trí 0-4."""
+    for i in range(5):
+        them_ram(i, nhiet=26.0 + i, khoi=2.5 + i, gas=0.1 * i, nuoc=0.5 * i)
+    cb = {r["vi_tri"]: r for r in live.doc_moi_nhat_dong_bo([0, 1, 2, 3, 4])}
+    for i in range(5):
+        tq = asyncio.run(incident_store.latest_telemetry(str(i), 1))[0]
+        r = cb[str(i)]
+        assert (r["nhiet_do_C"], r["khoi_ppm"], r["gas_pct_LEL"], r["muc_nuoc_cm"]) == (
+            round(tq["nhiet_do"], 2), round(tq["khoi"], 2), round(tq["gas"], 2), round(tq["nuoc"], 2))
+        assert r["nguon"] == "truc_tiep" and r["ghi_nhan_luc"] == "2026-12-10 09:25:00"  # UTC -> giờ VN
+
+
+def test_ram_thang_db_cu_va_khong_cham_db(moi_truong, monkeypatch):
+    them_ram(1, nhiet=28.0)
+    da_hoi = db_cu(monkeypatch, nhiet=24.1)
+    r = live.doc_moi_nhat_dong_bo([1])[0]
+    assert r["nhiet_do_C"] == 28.0 and r["nguon"] == "truc_tiep" and da_hoi == []
+
+
+def test_ram_chua_co_thi_doc_db_nhu_tong_quan(moi_truong, monkeypatch):
+    them_ram(2)
+    da_hoi = db_cu(monkeypatch)
+    ket = {r["vi_tri"]: r for r in live.doc_moi_nhat_dong_bo([1, 2])}
+    assert ket["2"]["nguon"] == "truc_tiep" and ket["1"]["nguon"] == "da_luu" and da_hoi == [[1]]
+    assert ket["1"]["ghi_nhan_luc"] == "2026-12-09 22:55:00"
+
+
+def test_telemetry_mqtt_only_khong_doc_db(moi_truong, monkeypatch):
+    monkeypatch.setattr(get_settings(), "telemetry_mqtt_only", True)
+    da_hoi = db_cu(monkeypatch)
+    r = live.doc_moi_nhat_dong_bo([1])[0]
+    assert r["co_du_lieu"] is False and da_hoi == []
+
+
+def test_db_loi_van_tra_ram(moi_truong, monkeypatch):
+    them_ram(1)
+    monkeypatch.setattr(repository, "doc_moi_nhat", lambda ids: (_ for _ in ()).throw(RuntimeError("db down")))
+    ket = {r["vi_tri"]: r for r in live.doc_moi_nhat_dong_bo([1, 2])}
+    assert ket["1"]["nguon"] == "truc_tiep" and ket["2"]["co_du_lieu"] is False
+    with pytest.raises(RuntimeError):  # không có RAM và DB hỏng: để công cụ báo lỗi chung
+        live.doc_moi_nhat_dong_bo([3])
+
+
+def test_cong_tac_live_tat_thi_chi_doc_db(moi_truong, monkeypatch):
+    monkeypatch.setattr(get_chatbot_settings(), "chatbot_live_enabled", False)
+    them_ram(1)
+    db_cu(monkeypatch)
+    r = live.doc_moi_nhat_dong_bo([1])[0]
+    assert r["nguon"] == "da_luu" and r["ghi_nhan_luc"] == "2026-12-09 22:55:00"
+
+
+# ---- đúng kịch bản lỗi: DB dừng ở 22:55 hôm trước, Tổng quan đang hiện số mới
+def test_kich_ban_L129_206_khong_con_tra_so_cu(client, monkeypatch):
+    them_ram(1, nhiet=28.0)                       # Tổng quan: căn 1 đang 28 °C
+    db_cu(monkeypatch, nhiet=24.1)                # bảng chatbot từng đọc: 22:55 hôm trước
+    dat_llm(monkeypatch, [goi_tool("get_latest_reading", {}), AIMessage(content="Căn hộ 1: nhiệt độ 28 °C lúc 09:25 10/12/2026.")])
+    r = hoi(client, "Nhiệt độ căn của tôi bây giờ?", header("user", "1")).json()
+    assert "28" in r["answer"] and "24.1" not in r["answer"] and r["stale"] is False
+    assert r["data_as_of"] == "2026-12-10 09:25:00" and "Lưu ý" not in r["answer"]
+
+
+def test_so_cu_tu_db_bi_goi_la_cu_ngay_dau_cau_tra_loi(client, monkeypatch):
+    db_cu(monkeypatch, luc="2026-12-09 22:55:00", nhiet=24.1)   # RAM trống (vd backend vừa khởi động), DB ngừng ghi
+    dat_llm(monkeypatch, [goi_tool("get_latest_reading", {}), AIMessage(content="Chưa có số đo đủ mới. Vui lòng xem Tổng quan.")])
+    r = hoi(client, "Nhiệt độ bây giờ?", header("user", "1")).json()
+    assert r["stale"] is True
+    assert r["answer"].startswith("Lưu ý:") and "10 giờ 35 phút" in r["answer"]   # 09:30 - 22:55 hôm trước
+    assert "chưa nhận được số đo trực tiếp" in r["answer"]
+    assert "24.1" not in r["answer"]
+
+
+def test_so_truc_tiep_qua_cu_bao_mat_ket_noi(client, monkeypatch):
+    them_ram(1, utc="2026-12-10T00:00:00+00:00")  # 07:00 giờ VN, cách 09:30 là 150 phút
+    dat_llm(monkeypatch, [goi_tool("get_latest_reading", {}), AIMessage(content="Chưa có số đo đủ mới. Vui lòng xem Tổng quan.")])
+    r = hoi(client, "Nhiệt độ bây giờ?", header("user", "1")).json()
+    assert r["stale"] is True and "số đo trực tiếp cuối cùng" in r["answer"] and "2 giờ 30 phút" in r["answer"]
+    assert "28" not in r["answer"]
+
+
+def test_ban_ghi_thong_ke_gan_day_bao_da_luu_den(client, monkeypatch):
+    db_cu(monkeypatch, luc="2026-12-09 22:55:00")
+    monkeypatch.setattr(repository, "doc_khoang_giay", lambda i, s, e, b, lim: {"vi_tri": str(i), "so_ban_tin": 10,
+                        "nhiet_do_C": {"min": 24.0, "max": 25.0, "tb": 24.5, "luc_max": "2026-12-09 22:00:00"}})
+    llm = dat_llm(monkeypatch, [goi_tool("get_recent_data", {"start": "2026-12-09", "bucket": "summary"}),
+                                AIMessage(content="Nhiệt độ cao nhất 25 °C.")])
+    r = hoi(client, "Hôm qua đến giờ nhiệt độ cao nhất?", header("user", "1")).json()
+    tool_msg = [m for m in llm.msgs_cuoi if m.type == "tool"][-1].content
+    assert '"da_luu_den":"2026-12-09 22:55:00"' in tool_msg
+    assert r["stale"] is True and "bản ghi đã lưu gần nhất" in r["answer"]
+
+
+# ---- phân quyền khi dùng RAM
+def test_phan_quyen_van_ep_khi_ram_co_du_lieu_moi_vi_tri(client, monkeypatch):
+    for i in range(5):
+        them_ram(i)
+    dat_llm(monkeypatch, [goi_tool("get_latest_reading", {"location": "3"})])
+    assert hoi(client, "căn 3?", header("user", "2")).json()["answer"] == policy.TEMPLATE_SAI_QUYEN
+    # cư dân chỉ nhận đúng 1 vị trí của mình trong kết quả công cụ
+    llm2 = dat_llm(monkeypatch, [goi_tool("get_latest_reading", {}), AIMessage(content="ok")])
+    hoi(client, "số đo của tôi?", header("user", "2"))
+    nd = _json.loads([m for m in llm2.msgs_cuoi if m.type == "tool"][-1].content)
+    assert [x["vi_tri"] for x in nd["ket_qua"]] == ["2"]
+
+
+def test_cu_dan_khong_xem_hanh_lang_du_ram_co(client, monkeypatch):
+    them_ram(0)
+    dat_llm(monkeypatch, [goi_tool("get_latest_reading", {"location": "0"})])
+    assert hoi(client, "hành lang?", header("user", "2")).json()["answer"] == policy.TEMPLATE_SAI_QUYEN
+
+
+# ---- L129-207/208: câu hỏi về sự cố
+def test_bql_hoi_su_co_duoc_chi_sang_lich_su_khong_bi_goi_ngoai_pham_vi(client, monkeypatch):
+    llm = dat_llm(monkeypatch, [])
+    r = hoi(client, "Hôm qua có sự cố nào không?", header("admin", None, "bql")).json()
+    assert llm.so_lan == 0 and r["refused"] is False
+    assert r["answer"] != policy.TEMPLATE_NGOAI_PHAM_VI and "Lịch sử BQL" in r["answer"] and "Lịch sử sự cố" in r["answer"]
+    assert "liên hệ BQL" not in r["answer"]
+    assert r["link"] == {"path": "/lich-su/su-co", "label": "Mở Lịch sử sự cố"}
+
+
+def test_cu_dan_hoi_su_co_duoc_chi_sang_tong_quan_va_bql(client, monkeypatch):
+    dat_llm(monkeypatch, [])
+    r = hoi(client, "Căn hộ tôi có cảnh báo nào không?", header("user", "2")).json()
+    assert "Tổng quan" in r["answer"] and "liên hệ BQL" in r["answer"] and r["refused"] is False
+    assert r["link"]["path"] == "/"
+
+
+def test_llm_bao_su_co_thi_code_thay_bang_huong_dan_dung_vai_tro(client, monkeypatch):
+    dat_llm(monkeypatch, [AIMessage(content=policy.REFUSE_INCIDENT)])
+    r = hoi(client, "Mấy hôm nay hệ thống ghi nhận gì bất thường chưa duyệt?", header("admin", None, "bql")).json()
+    assert "Lịch sử BQL" in r["answer"] and r["link"]["path"] == "/lich-su/su-co" and r["refused"] is False
+    dat_llm(monkeypatch, [AIMessage(content=policy.REFUSE_INCIDENT)])
+    r = hoi(client, "Mấy hôm nay hệ thống ghi nhận gì bất thường chưa duyệt?", header("user", "2")).json()
+    assert r["link"]["path"] == "/" and "liên hệ BQL" in r["answer"]
+
+
+def test_hoi_lan_so_lieu_va_su_co_tra_so_lieu_roi_kem_huong_dan(client, monkeypatch, repo_gia):
+    hoi_tool_ok(monkeypatch, "Căn hộ 2: nhiệt độ 27.5 °C lúc 09:00 10/12/2026.")
+    r = hoi(client, "Nhiệt độ căn 2 bây giờ và có sự cố không?", header("admin", None, "bql")).json()
+    assert "27.5" in r["answer"] and "Lịch sử BQL" in r["answer"] and r["link"]["path"] == "/lich-su/su-co"
+
+
+def test_khan_cap_luon_co_dong_an_toan_du_llm_khong_nhac(client, monkeypatch):
+    dat_llm(monkeypatch, [AIMessage(content="Bạn hãy bình tĩnh.")])
+    r = hoi(client, "Có sự cố cháy ở căn 2, tôi phải làm gì!", header("user", "2")).json()
+    assert r["answer"].startswith("Nếu đang có nguy hiểm") and "114" in r["answer"] and "báo BQL" in r["answer"]
+    assert r["link"]["path"] == "/"  # câu "sự cố + cháy" đi qua LLM (không chuyển thẳng sang trang) rồi kèm chỉ dẫn xem trang
+
+
+def test_khan_cap_bql_khong_bi_bao_bao_bql(client, monkeypatch):
+    dat_llm(monkeypatch, [AIMessage(content="Đã rõ.")])
+    r = hoi(client, "Có mùi gas ở hành lang!", header("admin", None, "bql")).json()
+    assert "114" in r["answer"] and "báo BQL" not in r["answer"]
+
+
+def test_khong_kich_hoat_an_toan_nham(client, monkeypatch):
+    dat_llm(monkeypatch, [AIMessage(content="Xin chào.")])
+    assert "114" not in hoi(client, "Bot có chạy không?", header("user", "2")).json()["answer"]
+
+
+def test_bql_khong_bao_gio_bi_bao_lien_he_bql():
+    for phut in (30, 90, 600):
+        for nguon in ("truc_tiep", "da_luu"):
+            assert "liên hệ BQL" not in policy.ghi_chu_du_lieu_cu(phut, "admin", nguon)
+    assert "liên hệ BQL" not in policy.mau_su_co("admin").text
+    from src.chatbot import prompts
+    assert "liên hệ BQL" not in prompts.mo_ta_vai_tro("admin", None).replace('không bao giờ bảo họ "liên hệ BQL"', "")
+    assert "BQL" in prompts.build_system_prompt("admin", None, "x")
+
+
+def test_audit_ghi_nguon_so_do_va_khan_cap(client, monkeypatch, tmp_path):
+    file = tmp_path / "audit.jsonl"
+    monkeypatch.setattr(get_chatbot_settings(), "chatbot_audit_file", str(file))
+    them_ram(1)
+    dat_llm(monkeypatch, [goi_tool("get_latest_reading", {}), AIMessage(content="Căn hộ 1: nhiệt độ 28 °C lúc 09:25 10/12/2026.")])
+    hoi(client, "Có mùi gas, nhiệt độ bây giờ?", header("user", "1"))
+    d = _json.loads(file.read_text(encoding="utf-8").splitlines()[0])
+    assert d["latest_source"] == "truc_tiep" and d["emergency"] is True and d["prompt_version"] == "v4.0"

@@ -32,6 +32,11 @@ class AssistantChatRequest(BaseModel):
     history: list[ChatTurn] = Field(default_factory=list, max_length=40)
 
 
+class ChatLink(BaseModel):
+    path: str
+    label: str
+
+
 class AssistantChatResponse(BaseModel):
     answer: str
     refused: bool = False
@@ -41,6 +46,8 @@ class AssistantChatResponse(BaseModel):
     request_id: str = ""
     # True nếu code đã tự thêm cảnh báo "bản ghi mới nhất đã cũ".
     stale: bool = False
+    # Nút mở trang xem tiếp (vd BQL hỏi về sự cố -> "Mở Lịch sử sự cố"); None nếu không có.
+    link: ChatLink | None = None
 
 
 class FeedbackRequest(BaseModel):
@@ -96,7 +103,8 @@ async def assistant_chat(
     except service.ChatbotKhongSanSangError as exc:
         raise HTTPException(503, detail="chatbot_unavailable") from exc
     return AssistantChatResponse(
-        answer=kq.answer, refused=kq.refused, data_as_of=kq.data_as_of, request_id=kq.request_id, stale=kq.stale
+        answer=kq.answer, refused=kq.refused, data_as_of=kq.data_as_of, request_id=kq.request_id, stale=kq.stale,
+        link=ChatLink(**kq.link) if kq.link else None,
     )
 
 

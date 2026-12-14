@@ -20,6 +20,7 @@ class ChatbotSettings(BaseSettings):
     )
 
     chatbot_enabled: bool = True
+    chatbot_live_enabled: bool = True  # False = quay về chỉ đọc sensor_data_second (không đồng bộ với Tổng quan)
 
     # Tài khoản DB riêng cho chatbot (bắt buộc khi truy vấn). Host/port/tên DB lấy từ DB_* sẵn có.
     chatbot_db_user: str = ""

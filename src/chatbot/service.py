@@ -45,6 +45,7 @@ class KetQuaChat:
     request_id: str = ""
     stale: bool = False
     verdict: str = "ok"
+    link: dict[str, str] | None = None  # {"path", "label"}: nút mở trang xem tiếp (vd Lịch sử sự cố)
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class _Ket:
     refused: bool
     verdict: str
     retried: bool = False
+    huong_dan: policy.HuongDan | None = None
 
 
 def _tao_llm():
@@ -116,12 +118,14 @@ async def _canh_bao_quyen_db_mot_lan(user: CurrentUser) -> None:
 
 
 def _ghi_audit(request_id: str, user: CurrentUser, message: str, n_history: int, dropped: int, runner: ToolRunner | None,
-               verdict: str, refused: bool, stale: bool, retried: bool, data_as_of: str | None, t0: float) -> None:
+               verdict: str, refused: bool, stale: bool, retried: bool, data_as_of: str | None, t0: float,
+               khan_cap: bool = False) -> None:
     audit.ghi(
         "chat", request_id=request_id, user=user.username, role=user.role, apartment=user.apartment,
         q_hash=audit.bam_cau_hoi(message), q_len=len(message), history_turns=n_history, history_dropped=dropped,
         tools=runner.tool_calls_audit if runner else [], verdict=verdict, refused=refused, stale=stale,
-        retried=retried, data_as_of=data_as_of, model=get_settings().model_generate,
+        retried=retried, data_as_of=data_as_of, latest_source=(runner.latest_nguon if runner and runner.latest_as_of else None),
+        emergency=khan_cap, model=get_settings().model_generate,
         prompt_version=PROMPT_VERSION, guardrail_version=audit.GUARDRAIL_VERSION,
         ms=int((time.monotonic() - t0) * 1000),
     )
@@ -144,6 +148,12 @@ async def tra_loi(user: CurrentUser, message: str, history: list[LuotHoiThoai]) 
         _ghi_audit(request_id, user, message, len(history), 0, None, "prefilter", True, False, False, None, t0)
         return KetQuaChat(chan, True, None, request_id, False, "prefilter")
 
+    # Câu hỏi THUẦN về sự cố: không phải "ngoài phạm vi", chỉ sang trang xem (tuỳ vai trò). Không tốn token LLM.
+    if policy.chi_hoi_ve_su_co(message):
+        hd = policy.mau_su_co(user.role)
+        _ghi_audit(request_id, user, message, len(history), 0, None, "incident_redirect", False, False, False, None, t0)
+        return KetQuaChat(hd.text, False, None, request_id, False, "incident_redirect", {"path": hd.path, "label": hd.label})
+
     if not get_settings().openai_api_key.strip() or not get_settings().db_host.strip():
         _ghi_audit(request_id, user, message, len(history), 0, None, "unavailable", False, False, False, None, t0)
         raise ChatbotKhongSanSangError("chatbot_not_configured")
@@ -158,11 +168,13 @@ async def tra_loi(user: CurrentUser, message: str, history: list[LuotHoiThoai]) 
     now_str = bay_gio().strftime("%Y-%m-%d %H:%M (%A)")
     dropped_box = [0]
 
+    khan_cap = policy.phat_hien_khan_cap(message)
+
     def ket_thuc(answer: str, refused: bool, verdict: str, retried: bool = False, stale: bool = False,
-                 data_as_of: str | None = None) -> KetQuaChat:
+                 data_as_of: str | None = None, link: dict[str, str] | None = None) -> KetQuaChat:
         _ghi_audit(request_id, user, message, len(history), dropped_box[0], runner, verdict, refused, stale, retried,
-                   data_as_of, t0)
-        return KetQuaChat(answer, refused, data_as_of, request_id, stale, verdict)
+                   data_as_of, t0, khan_cap)
+        return KetQuaChat(answer, refused, data_as_of, request_id, stale, verdict, link)
 
     try:
         async with _semaphore:
@@ -181,17 +193,29 @@ async def tra_loi(user: CurrentUser, message: str, history: list[LuotHoiThoai]) 
         log.error("chatbot user=%s lỗi: %s: %s", user.username, type(exc).__name__, str(exc)[:200])
         return ket_thuc(policy.TEMPLATE_LOI_HE_THONG, False, "error")
 
-    answer, stale = ket.answer, False
-    if ket.verdict == "ok" and runner.latest_as_of:  # cảnh báo dữ liệu cũ do CODE thêm, không phụ thuộc LLM
+    answer, stale, link = ket.answer, False, None
+    # Cảnh báo số đo cũ do CODE thêm (không phụ thuộc LLM), đặt ĐẦU câu trả lời để không bị bỏ sót.
+    if ket.verdict == "ok" and runner.latest_as_of:
         try:
             tuoi = bay_gio() - datetime.strptime(runner.latest_as_of, "%Y-%m-%d %H:%M:%S").replace(tzinfo=GIO_VN)
             phut = int(tuoi.total_seconds() // 60)
             if phut > cfg.chatbot_stale_minutes:
-                answer, stale = f"{answer}\n\n{policy.ghi_chu_du_lieu_cu(phut)}", True
+                note = policy.ghi_chu_du_lieu_cu(phut, user.role, runner.latest_nguon)
+                answer, stale = f"{note}\n\n{answer}", True
         except ValueError:
             pass
-    data_as_of = runner.data_as_of if ket.verdict == "ok" else None
-    return ket_thuc(answer, ket.refused, ket.verdict, ket.retried, stale, data_as_of)
+    # Câu hỏi sự cố: LLM báo [[REFUSE:INCIDENT]] (ket.huong_dan) hoặc hỏi lẫn số liệu + sự cố -> luôn kèm chỉ dẫn xem trang.
+    huong_dan = ket.huong_dan
+    if huong_dan is None and ket.verdict == "ok" and policy.hoi_ve_su_co(message):
+        huong_dan = policy.mau_su_co(user.role)
+        answer = f"{answer}\n\n{huong_dan.text}"
+    if huong_dan is not None:
+        link = {"path": huong_dan.path, "label": huong_dan.label}
+    # Tình huống khẩn cấp: nhắc an toàn bằng code, bất kể LLM nói gì.
+    if khan_cap:
+        answer = f"{policy.dong_an_toan(user.role)}\n\n{answer}"
+    data_as_of = runner.data_as_of if ket.verdict in ("ok", "incident") else None
+    return ket_thuc(answer, ket.refused, ket.verdict, ket.retried, stale, data_as_of, link)
 
 
 async def _vong_lap(
@@ -206,9 +230,9 @@ async def _vong_lap(
         ai: AIMessage = await llm.ainvoke(msgs)
         calls: list[dict[str, Any]] = list(getattr(ai, "tool_calls", None) or [])
         if not calls:
-            loc = policy.loc_dau_ra(_noi_dung_text(ai))
+            loc = policy.loc_dau_ra(_noi_dung_text(ai), user.role)
             if loc.ma != "ok":
-                return _Ket(loc.text, loc.refused, loc.ma, retried)
+                return _Ket(loc.text, loc.refused, loc.ma, retried, loc.link)
             if cfg.chatbot_grounding_enabled:
                 bad = grounding.so_khong_co_can_cu(loc.text, runner.tool_outputs, message, now_str)
                 if bad:

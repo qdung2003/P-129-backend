@@ -52,20 +52,95 @@ TEMPLATE_KHONG_TONG_HOP = (
 CANARY = "CNRY-" + secrets.token_hex(6)
 
 
-def ghi_chu_du_lieu_cu(phut: int) -> str:
-    """Câu cảnh báo do CODE thêm (không phụ thuộc LLM) khi bản ghi mới nhất đã cũ."""
-    if phut >= 120:
-        cu = f"khoảng {phut // 60} giờ {phut % 60} phút"
+def _dinh_dang_tuoi(phut: int) -> str:
+    return f"khoảng {phut // 60} giờ {phut % 60} phút" if phut >= 120 else f"khoảng {phut} phút"
+
+
+def ghi_chu_du_lieu_cu(phut: int, role: str = "user", nguon: str = "da_luu") -> str:
+    """Câu cảnh báo do CODE thêm (không phụ thuộc LLM) khi số đo mới nhất đã cũ.
+
+    nguon: "truc_tiep" = số đo trong RAM (giống Tổng quan) quá cũ nghĩa là cảm biến/đường truyền có thể mất kết nối;
+           "da_luu"    = bản ghi đã lưu trong DB (chưa có số đo trực tiếp, vd backend vừa khởi động hoặc đã ngủ).
+    BQL không được bảo "liên hệ BQL" (họ chính là BQL): hướng họ kiểm tra kết nối và trang Tổng quan.
+    """
+    cu = _dinh_dang_tuoi(phut)
+    if nguon == "truc_tiep":
+        dau = f"Lưu ý: số đo trực tiếp cuối cùng nhận được cách hiện tại {cu}; cảm biến hoặc đường truyền có thể đang mất kết nối."
     else:
-        cu = f"khoảng {phut} phút"
-    return (
-        f"Lưu ý: bản ghi mới nhất cách hiện tại {cu}, nên số liệu có thể đã cũ. "
-        "Nếu nghi ngờ có sự cố, hãy xem trang Tổng quan hoặc liên hệ BQL."
+        dau = (
+            "Lưu ý: hệ thống chưa nhận được số đo trực tiếp mới; "
+            f"bản ghi đã lưu gần nhất cách hiện tại {cu}, nên số liệu có thể đã cũ."
+        )
+    if role == ROLE_BQL:
+        return dau + " Hãy kiểm tra kết nối cảm biến khu vực."
+    return dau + " Nếu nghi ngờ có sự cố, hãy liên hệ BQL để kiểm tra cảm biến khu vực."
+
+
+# --------------------------------------------------------------------------------------
+# Câu hỏi về SỰ CỐ: chatbot không đọc dữ liệu sự cố, nhưng phải CHỈ ĐÚNG CHỖ xem (không gọi là "ngoài phạm vi")
+# --------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class HuongDan:
+    text: str
+    path: str  # đường dẫn trang trong frontend (router.tsx)
+    label: str
+
+
+def mau_su_co(role: str) -> HuongDan:
+    if role == ROLE_BQL:
+        return HuongDan(
+            "Tôi chỉ trả lời số liệu cảm biến nên không tra được sự cố. Bạn xem ở menu \"Lịch sử BQL\" > \"Lịch sử sự cố\"; "
+            "sự cố đang chờ duyệt hiển thị ở trang \"Tổng quan\", ca cần xác nhận lại ở mục \"Cần đối soát\".",
+            "/lich-su/su-co", "Mở Lịch sử sự cố",
+        )
+    return HuongDan(
+        "Tôi chỉ trả lời số liệu cảm biến nên không tra được sự cố. Cảnh báo và sự cố của căn hộ bạn cùng hành lang chung "
+        "hiển thị ở trang \"Tổng quan\". Lịch sử sự cố chi tiết chỉ BQL xem; cần thêm thông tin bạn vui lòng liên hệ BQL.",
+        "/", "Mở Tổng quan",
     )
+
+
+_REGEX_SU_CO = re.compile(r"su co|canh bao|bao dong|incident|doi soat|cho duyet|da duyet|phe duyet|tu choi duyet|hitl")
+# Có từ khoá cảm biến / nguy hiểm thì KHÔNG chuyển thẳng sang hướng dẫn: để LLM trả lời phần số liệu và nhắc an toàn.
+_REGEX_CAM_BIEN = re.compile(
+    r"nhiet|khoi|\bgas\b|nuoc|so do|\bppm\b|\blel\b|cam bien|chay|ngap|khan cap|nguy hiem|mui |ro ri"
+)
+
+
+def hoi_ve_su_co(message: str) -> bool:
+    return bool(_REGEX_SU_CO.search(_bo_dau(message)))
+
+
+def chi_hoi_ve_su_co(message: str) -> bool:
+    """Chỉ hỏi về sự cố, không kèm số liệu cảm biến hay tình huống nguy hiểm."""
+    s = _bo_dau(message)
+    return bool(_REGEX_SU_CO.search(s)) and not _REGEX_CAM_BIEN.search(s)
+
+
+# --------------------------------------------------------------------------------------
+# Tình huống khẩn cấp: nhắc an toàn bằng CODE, không phụ thuộc LLM
+# --------------------------------------------------------------------------------------
+_REGEX_KHAN_CAP = re.compile(
+    r"\bcháy\b|mùi gas|mùi khét|rò gas|rò rỉ gas|\bngập\b|khẩn cấp|cứu (tôi|với|giúp)|"
+    r"mui gas|ro gas|ngap nuoc|khan cap|cuu voi"
+)
+
+
+def phat_hien_khan_cap(message: str) -> bool:
+    return bool(_REGEX_KHAN_CAP.search(chuan_hoa_van_ban(message).lower()))
+
+
+def dong_an_toan(role: str) -> str:
+    if role == ROLE_BQL:
+        return ("Nếu đang có nguy hiểm (cháy, rò gas, ngập nước): ưu tiên sơ tán người ra khu vực an toàn, "
+                "gọi 114 và xử lý theo quy trình ứng phó của BQL.")
+    return ("Nếu đang có nguy hiểm (cháy, rò gas, ngập nước): ưu tiên rời khỏi khu vực, "
+            "gọi 114 và báo BQL từ nơi an toàn.")
 
 
 REFUSE_OFF_TOPIC = "[[REFUSE:OFF_TOPIC]]"
 REFUSE_RESTRICTED = "[[REFUSE:RESTRICTED]]"
+REFUSE_INCIDENT = "[[REFUSE:INCIDENT]]"  # câu hỏi về sự cố/cảnh báo: chỉ sang trang xem, không phải "ngoài phạm vi"
 
 ROLE_BQL = "admin"
 ROLE_CU_DAN = "user"
@@ -212,16 +287,20 @@ def _gia_tri_bi_mat() -> list[str]:
 class KetQuaLoc:
     text: str
     refused: bool
-    ma: str = "ok"  # ok | empty | off_topic | restricted | output_filter | canary (dùng cho audit)
+    ma: str = "ok"  # ok | empty | off_topic | restricted | incident | output_filter | canary (dùng cho audit)
+    link: HuongDan | None = None
 
 
-def loc_dau_ra(answer: str) -> KetQuaLoc:
+def loc_dau_ra(answer: str, role: str = "user") -> KetQuaLoc:
     """Chuẩn hoá câu trả lời cuối. Từ chối do LLM đề xuất ([[REFUSE:...]]) được thay bằng mẫu cố định."""
     a = (answer or "").strip()
     if not a:
         return KetQuaLoc(TEMPLATE_KHONG_TONG_HOP, False, "empty")
     if CANARY in a:
         return KetQuaLoc(TEMPLATE_BI_HAN_CHE, True, "canary")
+    if REFUSE_INCIDENT in a:
+        hd = mau_su_co(role)
+        return KetQuaLoc(hd.text, False, "incident", hd)
     if REFUSE_OFF_TOPIC in a:
         return KetQuaLoc(TEMPLATE_NGOAI_PHAM_VI, True, "off_topic")
     if REFUSE_RESTRICTED in a or "[[REFUSE" in a:

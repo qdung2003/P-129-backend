@@ -13,7 +13,8 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from src.chatbot import audit, repository as repo
+from src.chatbot import audit, live
+from src.chatbot import repository as repo
 from src.chatbot.policy import LoiDauVaoError, SaiQuyenError, phan_quyen_vi_tri
 from src.chatbot.repository import GIO_VN
 from src.chatbot.settings import get_chatbot_settings
@@ -34,8 +35,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "function": {
             "name": "get_latest_reading",
             "description": (
-                "Số đo MỚI NHẤT cùng nguồn với Tổng quan, ưu tiên RAM rồi mới đọc cơ sở dữ liệu nếu thiếu vị trí. "
-                "Kèm thời điểm; vị trí quá cũ không trả giá trị cảm biến. "
+                "Số đo MỚI NHẤT cùng nguồn với Tổng quan (ưu tiên RAM, thiếu vị trí mới đọc bản lưu). "
+                "Kèm thời điểm và nguon ('truc_tiep' | 'da_luu'). "
+                "Vị trí quá cũ không trả giá trị cảm biến. "
                 "Dùng cho câu hỏi 'hiện tại', 'bây giờ', 'mới nhất'."
             ),
             "parameters": {"type": "object", "properties": {"location": _THAM_SO_VI_TRI}, "required": []},
@@ -137,10 +139,15 @@ class ToolRunner:
         self.tool_calls_audit: list[dict[str, Any]] = []  # tên + tham số đã rút gọn, cho audit
         self.tool_outputs: list[str] = []  # JSON đã trả cho LLM: nguồn căn cứ để đối chiếu số liệu
         self.data_as_of: str | None = None  # bản ghi mới nhất mà công cụ đã trả (giờ VN)
-        self.latest_as_of: str | None = None  # thời điểm cũ nhất của get_latest_reading: không để căn mới che căn cũ
+        self.latest_as_of: str | None = None  # thời điểm cũ nhất của get_latest_reading / mốc live: không để căn mới che căn cũ
+        self.latest_nguon: str = "da_luu"
 
     def _ids(self, args: dict[str, Any]) -> list[int]:
         return phan_quyen_vi_tri(self.role, self.apartment, args.get("location"))
+
+    def _cap_nhat_latest(self, moment: str | None, nguon: str) -> None:
+        if moment and (self.latest_as_of is None or moment < self.latest_as_of):
+            self.latest_as_of, self.latest_nguon = moment, nguon
 
     def _ghi_nho_moi_nhat(self, moment: str | None) -> None:
         if moment and (self.data_as_of is None or moment > self.data_as_of):
@@ -148,15 +155,14 @@ class ToolRunner:
 
     # ---- từng công cụ (đồng bộ; được chạy trong thread) ----
     def _latest(self, args: dict[str, Any]) -> dict[str, Any]:
-        rows = repo.doc_moi_nhat(self._ids(args))
+        rows = live.doc_moi_nhat_dong_bo(self._ids(args))  # cùng nguồn và thứ tự ưu tiên với trang Tổng quan
         result = []
         now = bay_gio()
         max_age = timedelta(minutes=get_chatbot_settings().chatbot_stale_minutes)
         for row in rows:
             luc = row.get("ghi_nhan_luc")
             self._ghi_nho_moi_nhat(luc)
-            if luc and (self.latest_as_of is None or luc < self.latest_as_of):
-                self.latest_as_of = luc
+            self._cap_nhat_latest(luc, row.get("nguon", "da_luu"))
             if row.get("co_du_lieu"):
                 try:
                     moment = datetime.strptime(luc or "", "%Y-%m-%d %H:%M:%S").replace(tzinfo=repo.GIO_VN)
@@ -165,8 +171,11 @@ class ToolRunner:
                     fresh = False
                 if not fresh:
                     # Không để LLM (hay grounding) dùng số cũ như số hiện tại, kể cả chỉ một căn bị cũ.
-                    row = {key: row[key] for key in ("vi_tri", "ten_vi_tri", "ghi_nhan_luc") if key in row}
-                    row.update(co_du_lieu=False, ghi_chu="Chưa có số đo đủ mới. Xem trang Tổng quan; không suy ra trạng thái hiện tại từ số đo cũ.")
+                    row = {key: row[key] for key in ("vi_tri", "ten_vi_tri", "ghi_nhan_luc", "nguon") if key in row}
+                    row.update(
+                        co_du_lieu=False,
+                        ghi_chu="Chưa có số đo đủ mới. Xem trang Tổng quan; không suy ra trạng thái hiện tại từ số đo cũ.",
+                    )
             result.append(row)
         return {"ket_qua": result}
 
@@ -196,6 +205,14 @@ class ToolRunner:
         ket_qua = [
             repo.doc_khoang_giay(i, start, end, bucket, cfg.chatbot_row_limit) for i in ids
         ]
+        if end >= bay_gio() - timedelta(minutes=2):
+            # Khoảng hỏi kéo tới "bây giờ": mốc live/DB mới nhất (cùng nguồn Tổng quan), không nhầm RAM với bản lưu.
+            for kq, r in zip(ket_qua, live.doc_moi_nhat_dong_bo(ids)):
+                luu = r.get("ghi_nhan_luc")
+                kq["da_luu_den"] = luu
+                kq["nguon_moi_nhat"] = r.get("nguon", "da_luu")
+                self._ghi_nho_moi_nhat(luu)
+                self._cap_nhat_latest(luu, r.get("nguon", "da_luu"))
         return {
             "khoang": {"tu": start.astimezone(GIO_VN).strftime("%Y-%m-%d %H:%M"),
                        "den": end.astimezone(GIO_VN).strftime("%Y-%m-%d %H:%M")},
@@ -219,9 +236,13 @@ class ToolRunner:
         return {"khoang": {"tu_ngay": d1.isoformat(), "den_ngay": d2.isoformat()}, "ket_qua": ket_qua}
 
     def _coverage(self, args: dict[str, Any]) -> dict[str, Any]:
-        rows = repo.doc_pham_vi(self._ids(args))
+        ids = self._ids(args)
+        rows = repo.doc_pham_vi(ids)
+        truc_tiep = live.moi_nhat_truc_tiep(ids)
         for r in rows:
+            r["so_do_truc_tiep_moi_nhat"] = truc_tiep.get(int(r["vi_tri"]))  # như Tổng quan; None = chưa nhận số đo trực tiếp
             self._ghi_nho_moi_nhat(r["du_lieu_theo_giay"]["den"])
+            self._ghi_nho_moi_nhat(r["so_do_truc_tiep_moi_nhat"])
         return {"bay_gio": bay_gio().strftime("%Y-%m-%d %H:%M:%S"), "ket_qua": rows}
 
     _HAM = {
